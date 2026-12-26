@@ -246,16 +246,14 @@ unsafe fn parse_http_error(err_ptr: *const u8) -> QuestOpError {
     }
     let tag = std::ptr::read_unaligned(err_ptr as *const u64);
     match tag {
-        // RateLimited (HTTP 429): retry_after at +0x08, optional message PhxOptString at +0x18.
+        // RateLimited (HTTP 429), as messages_http reads it
         7 => {
-            let raw_secs = std::ptr::read_unaligned(err_ptr.add(0x08) as *const u64);
-            let raw_nanos = std::ptr::read_unaligned(err_ptr.add(0x10) as *const u32);
-            let retry_after_ms = if raw_secs <= 86_400 && raw_nanos < 1_000_000_000 {
-                Some(raw_secs.saturating_mul(1_000).saturating_add((raw_nanos / 1_000_000) as u64))
-            } else {
-                let f = f64::from_bits(raw_secs);
-                (f.is_finite() && (0.0..=86_400.0).contains(&f)).then_some((f * 1_000.0).ceil() as u64)
-            };
+            use super::messages_http::{seconds_among, RATE_LIMIT_REST, RATE_LIMIT_WORDS};
+            let mut words = [0u64; RATE_LIMIT_WORDS];
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = std::ptr::read_unaligned(err_ptr.add(RATE_LIMIT_REST + i * 8) as *const u64);
+            }
+            let retry_after_ms = seconds_among(&words);
             let message = read_opt_phx_string(err_ptr.add(0x18) as usize)
                 .unwrap_or_else(|| "rate limited".into());
             QuestOpError { status: Some(429), code: None, retry_after_ms, message }

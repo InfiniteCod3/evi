@@ -30,7 +30,9 @@
 //!   text-feedback-critical too, as Evi's Message Logger shows deleted text on desktop.
 //! - N, where that builder puts the rendered text into the message's column (Div::child, RVA
 //!   0x7e6923d): the message's notes go into the column right after it, each a marker of Phoenix's
-//!   own (0x809dfb2 with patch D), named "evi-note-<message>-<n>", in a flex column of Evi's.
+//!   own (0x809dfb2 with patch D), named "evi-note-<message>-<n>", in a flex column of Evi's. Notes
+//!   without a tooltip of their own are Evi's divs instead, made with the marker's setters
+//!   (NoteLook), as Message Logger's history looks on desktop.
 //!
 //! Not covered: a system message's "(edited)" (the content's other branch, 0x7f7d1d8, builds its
 //! marker only when a flag of its own is set, so patch C there could leave the flag up for the next
@@ -94,9 +96,10 @@ const INTO_COLUMN: &str = "31 c9 88 8d ?? ?? 00 00 88 8d ?? ?? 00 00 48 89 f1 48
 const SETTER_HEAD: [u8; 29] = [
     0x55, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48, 0xc7, 0x45, 0xf8, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x8d, 0x45, 0xf0, 0x48, 0x89, 0x08, 0x48, 0x89, 0xc1, 0xe8,
 ];
-/// The style's display (Some(Flex) is 1) and flex direction (Some(Column) is 1), in 2.0.101989
-const DISPLAY: u16 = 0x277;
-const DIRECTION: u16 = 0x275;
+/// What a setter writes for display: flex and for flex-direction: column (`Some(Flex)`,
+/// `Some(Column)`). position: absolute is written as 1 too, on a byte close by.
+const FLEX: u8 = 1;
+const COLUMN: u8 = 1;
 
 /// What patch C hands Phoenix for one message: its pair (two Rust Strings: cap, ptr, len) and the
 /// label as a SmolStr
@@ -150,6 +153,42 @@ struct Calls {
     ptr_slot: usize,
     /// text-feedback-critical's offset in the context
     critical: u32,
+    /// What styled notes are made with; without it every note is a marker
+    look: Option<NoteLook>,
+}
+
+/// The setters Phoenix makes its "(edited)" marker with, for lines of Evi's own: each takes a div
+/// and gives it back
+struct NoteLook {
+    /// Phoenix's spacing (0 to 255) at the density in use
+    space: unsafe extern "win64" fn(u8) -> f32,
+    /// margin-left, font-size and line-height, in px
+    left: unsafe extern "win64" fn(usize, f32) -> usize,
+    size: unsafe extern "win64" fn(usize, f32) -> usize,
+    height: unsafe extern "win64" fn(usize, f32) -> usize,
+    /// The text colour, a theme colour
+    colour: unsafe extern "win64" fn(usize, u32) -> usize,
+    /// Text into a div (a SmolStr, moved in)
+    text: unsafe extern "win64" fn(usize, *const [u8; 24]) -> usize,
+    /// How much chat text is scaled: `scale(scales.0)`, times `scale(scales.1)` unless `flag()`
+    flag: unsafe extern "win64" fn() -> u8,
+    scale: unsafe extern "win64" fn(usize) -> f32,
+    scales: (usize, usize),
+    /// overflow: hidden, so that long text wraps next to its time instead of pushing out of the row
+    hidden: unsafe extern "win64" fn(usize) -> usize,
+    /// chat-text-muted's offset in the context
+    muted: u32,
+    bar: Option<Bar>,
+}
+
+/// A line down the left
+struct Bar {
+    /// A 1 px border on the left
+    border: unsafe extern "win64" fn(usize) -> usize,
+    /// The border's colour, a theme colour
+    colour: unsafe extern "win64" fn(usize, u32) -> usize,
+    /// border-subtle's offset in the context
+    subtle: u32,
 }
 static CALLS: std::sync::OnceLock<Calls> = std::sync::OnceLock::new();
 
@@ -198,8 +237,8 @@ pub fn set(labels: Vec<(u64, String, String)>) {
 pub fn set_notes(notes: Vec<(u64, String, String, bool)>) {
     let mut v: Vec<(u64, Vec<NoteLine>)> = Vec::new();
     for (id, text, tip, formatted) in notes {
-        // A note is one line (Phoenix's marker draws its text as it is)
-        let text = text.replace(['\n', '\r', '\t'], " ");
+        // A plain note is one line; a formatted one (an old version's text) keeps its lines
+        let text = if formatted { text.replace('\r', "").replace('\t', "    ") } else { text.replace(['\n', '\r', '\t'], " ") };
         let text = text.trim();
         if text.is_empty() {
             continue;
@@ -225,9 +264,39 @@ pub fn set_notes(notes: Vec<(u64, String, String, bool)>) {
 /// Messages whose notes were drawn, each logged once (to see Phoenix asked for them)
 static DRAWN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
+/// One line of a message's notes, as it's shown
+#[derive(Debug, PartialEq)]
+enum Shown {
+    /// A small line on its own
+    Caption(&'static str),
+    /// When an old version was written, and what it said
+    Version(&'static str, &'static str),
+    /// A line with something else on hover: Phoenix's marker, which has the tooltip
+    Marker(&'static str, &'static str),
+}
+
+/// A plain note followed by a formatted one is that version's time and its text; any other note is
+/// a line of its own
+fn shown(lines: &[NoteLine]) -> Vec<Shown> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let (text, tip, formatted) = lines[i];
+        i += 1;
+        out.push(match lines.get(i) {
+            Some(&(body, _, true)) if !formatted => {
+                i += 1;
+                Shown::Version(text, body)
+            }
+            _ if tip != text => Shown::Marker(text, tip),
+            _ => Shown::Caption(text),
+        });
+    }
+    out
+}
+
 /// Adds a message's notes to `parent` (the column its text just went into), in a column of their
-/// own: a plain note followed by a formatted one is that version's time and its text, on one line;
-/// any other note is a line of its own. Gives `parent` back; never blocks Phoenix.
+/// own. Gives `parent` back; never blocks Phoenix.
 unsafe fn add_notes(parent: usize, id: u64, ctx: usize) -> usize {
     let Some(c) = CALLS.get() else { return parent };
     let lines = {
@@ -235,30 +304,76 @@ unsafe fn add_notes(parent: usize, id: u64, ctx: usize) -> usize {
         let Ok(i) = g.binary_search_by_key(&id, |e| e.0) else { return parent };
         g[i].1.clone()
     };
-    let first = DRAWN.try_lock().is_ok_and(|mut g| g.get_or_insert_with(HashSet::new).insert(id));
-    let mut list = (c.column)((c.flex)((c.div)()));
-    let mut n = 0;
-    let mut i = 0;
-    while i < lines.len() {
-        let (text, tip, formatted) = lines[i];
-        let line = if !formatted && lines.get(i + 1).is_some_and(|l| l.2) {
-            // The time, then the text it had until then
-            let (body, _, _) = lines[i + 1];
-            i += 2;
-            marker(c, intern(&format!("{text}\u{a0}\u{a0}{body}")), tip, ctx, id, n)
-        } else {
-            i += 1;
-            marker(c, text, tip, ctx, id, n)
-        };
-        n += 1;
-        if let Some(line) = line {
-            list = (c.child)(list, line);
-        }
-    }
-    if first {
+    if DRAWN.try_lock().is_ok_and(|mut g| g.get_or_insert_with(HashSet::new).insert(id)) {
         log(&format!("notes: drew {} lines under {id}", lines.len()));
     }
-    (c.child)(parent, list)
+    let lines = shown(&lines);
+    match &c.look {
+        Some(l) if ctx != 0 && !lines.iter().any(|x| matches!(x, Shown::Marker(..))) => styled(c, l, parent, &lines, ctx),
+        _ => {
+            let mut list = (c.column)((c.flex)((c.div)()));
+            for (n, line) in lines.iter().enumerate() {
+                let (text, tip) = match line {
+                    Shown::Caption(t) => (*t, *t),
+                    Shown::Marker(t, tip) => (*t, *tip),
+                    Shown::Version(at, body) => (intern(&format!("{at}\u{a0}\u{a0}{}", body.replace('\n', " "))), *at),
+                };
+                if let Some(m) = marker(c, text, tip, ctx, id, n) {
+                    list = (c.child)(list, m);
+                }
+            }
+            (c.child)(parent, list)
+        }
+    }
+}
+
+/// The notes as Message Logger's history looks on desktop: a line down the left, then a 12 px
+/// caption and each version at 14 px after its 12 px time, muted, 2 px apart
+unsafe fn styled(c: &Calls, l: &NoteLook, parent: usize, lines: &[Shown], ctx: usize) -> usize {
+    let colour = |at: u32| *((ctx + at as usize) as *const u32);
+    let muted = colour(l.muted);
+    let mut zoom = (l.scale)(l.scales.0);
+    if (l.flag)() == 0 {
+        zoom *= (l.scale)(l.scales.1);
+    }
+    let text = |s: &'static str, size: f32, height: f32| {
+        let el = (l.colour)((l.height)((l.size)((c.div)(), size * zoom), height * zoom), muted);
+        let s = smol(s);
+        (c.child)(el, (l.text)((c.div)(), &s))
+    };
+    let column = || (c.column)((c.flex)((c.div)()));
+    // An empty line of `px`: the space between things
+    let gap = |px: f32| text("\u{a0}", 1.0, px);
+
+    let mut list = column();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            list = (c.child)(list, gap(2.0));
+        }
+        let el = match *line {
+            Shown::Caption(t) | Shown::Marker(t, _) => text(t, 12.0, 16.0),
+            Shown::Version(at, body) => {
+                let mut said = (l.hidden)(column());
+                for part in body.split('\n') {
+                    said = (c.child)(said, text(if part.trim().is_empty() { "\u{a0}" } else { part }, 14.0, 20.0));
+                }
+                let row = (c.child)((c.flex)((c.div)()), text(at, 12.0, 20.0));
+                (c.child)(row, (l.left)(said, (l.space)(6)))
+            }
+        };
+        list = (c.child)(list, el);
+    }
+    // The line is 2 px: a 1 px border in another
+    let list = (l.left)(list, (l.space)(8));
+    let list = match &l.bar {
+        Some(b) => {
+            let subtle = colour(b.subtle);
+            let edge = |inner: usize| (c.child)((b.colour)((b.border)((c.div)()), subtle), inner);
+            edge(edge(list))
+        }
+        None => list,
+    };
+    (c.child)((c.child)((c.child)(parent, gap(4.0)), list), gap(4.0))
 }
 
 /// Phoenix's "(edited)" marker with `text` (patch D, restyle 2: Phoenix's muted colour) and `tip`
@@ -407,14 +522,188 @@ unsafe fn bytes(at: usize, n: usize) -> &'static [u8] {
     std::slice::from_raw_parts(at as *const u8, n)
 }
 
-/// If `f` is a GPUI style setter writing `value` to the style's byte at `field`: the style getter
-/// it calls
-unsafe fn setter(img: &Image, f: usize, field: u16, value: u8) -> Option<usize> {
+/// A GPUI style setter that writes one byte
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Setter {
+    /// The function that gives it the style (each kind of element has its own)
+    style: usize,
+    /// The byte's place in the style, and what's written there
+    field: u16,
+    value: u8,
+}
+
+/// `f`, if it's such a setter
+unsafe fn setter(img: &Image, f: usize) -> Option<Setter> {
     if !img.contains(f) || !img.contains(f + 0x30) || bytes(f, SETTER_HEAD.len()) != SETTER_HEAD {
         return None;
     }
-    let tail = [0x90, 0xc6, 0x80, field as u8, (field >> 8) as u8, 0x00, 0x00, value, 0x48, 0x8b, 0x45, 0xf0];
-    (bytes(f + 0x21, tail.len()) == tail).then(|| img.rel32_target(f + 0x1d))
+    let (value, field) = setter_tail(bytes(f + 0x21, 12))?;
+    Some(Setter { style: img.rel32_target(f + 0x1d), field, value })
+}
+
+/// What `nop; mov byte [rax+F],V; mov rax,[rbp-0x10]` writes, and where: (V, F)
+fn setter_tail(b: &[u8]) -> Option<(u8, u16)> {
+    let known = b.len() == 12 && b[..3] == [0x90, 0xc6, 0x80] && b[5..7] == [0, 0] && b[8..] == [0x48, 0x8b, 0x45, 0xf0];
+    known.then(|| (b[7], u16::from_le_bytes([b[3], b[4]])))
+}
+
+/// flex-direction: column among the setters Phoenix calls right after display: flex (`flex`), each
+/// with how often: of the ones that write COLUMN to another field of the same style, the one called
+/// most by far. Nothing about where the field is: position: absolute looks the same and is as
+/// common, but it hardly ever comes right after flex.
+fn pick_column(flex: Setter, after: &HashMap<(usize, Setter), usize>) -> Option<usize> {
+    let mut v: Vec<(usize, usize)> = after
+        .iter()
+        .filter(|((_, s), _)| s.style == flex.style && s.field != flex.field && s.value == COLUMN)
+        .map(|((f, _), n)| (*n, *f))
+        .collect();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    let (most, f) = *v.first()?;
+    let next = v.get(1).map_or(0, |e| e.0);
+    (most >= 10 && most >= next * 3).then_some(f)
+}
+
+/// The setter for flex-direction: column on the elements `flex` makes a flex box
+unsafe fn column_setter(img: &Image, flex_fn: usize, flex: Setter) -> Option<usize> {
+    let end = img.text.0 + img.text.1;
+    let mut after: HashMap<(usize, Setter), usize> = HashMap::new();
+    for site in img.find_calls(flex_fn) {
+        let from = site + 5;
+        let to = (from + 0x30).min(end.saturating_sub(5));
+        let next = (from..to).filter(|&a| *(a as *const u8) == 0xe8).map(|a| img.rel32_target(a + 1)).find_map(|f| setter(img, f).map(|s| (f, s)));
+        if let Some(next) = next {
+            *after.entry(next).or_default() += 1;
+        }
+    }
+    pick_column(flex, &after)
+}
+
+/// The style getter a marker's setter calls (`lea rcx,[rbp-?]; call getter`): one per kind of
+/// setter, so setters with the same one work on the same elements
+unsafe fn style_of(img: &Image, f: usize) -> Option<usize> {
+    if !img.contains(f) || !img.contains(f + 0x40) {
+        return None;
+    }
+    (f..f + 0x30).find(|&a| bytes(a, 3) == [0x48, 0x8d, 0x4d] && bytes(a + 4, 1) == [0xe8]).map(|a| img.rel32_target(a + 5))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x} ")).collect()
+}
+
+/// Finds what styled notes are made with, in the marker element (`element..end`, its colour set at
+/// `colour`) and around its setters
+unsafe fn find_look(img: &Image, element: usize, end: usize, colour: usize, div: usize, hsla: usize, flex: Setter, muted: u32, subtle: u32) -> Result<NoteLook, String> {
+    // The call right after `prefix`, in the element: (where, what it calls)
+    let after = |from: usize, prefix: &[u8]| {
+        (from..end - prefix.len() - 5).find(|&a| bytes(a, prefix.len()) == prefix && bytes(a + prefix.len(), 1) == [0xe8]).map(|a| (a + prefix.len(), img.rel32_target(a + prefix.len() + 1)))
+    };
+    // `mov cl,4; call space`, then the margin it's given to: `mov rcx,rdi; movaps xmm1,xmm0; call`
+    let (at, space) = after(element, &[0xb1, 0x04]).ok_or("the marker's spacing wasn't found")?;
+    let (at, left) = after(at, &[0x48, 0x89, 0xf9, 0x0f, 0x28, 0xc8]).ok_or("the marker's margin wasn't found")?;
+    // `call flag; nop; mov bl,al`, then the two scales, each `lea rcx,[static]; call scale`
+    let flag = (at + 5..end - 8).find(|&a| bytes(a, 1) == [0xe8] && bytes(a + 5, 1) == [0x90] && matches!(bytes(a + 6, 2), [0x88, 0xc3] | [0x8a, 0xd8]));
+    let flag = flag.ok_or("the marker's scale wasn't found")?;
+    let statics: Vec<(usize, usize)> = (flag..end - 12).filter(|&a| bytes(a, 3) == [0x48, 0x8d, 0x0d] && bytes(a + 7, 1) == [0xe8]).map(|a| (img.rel32_target(a + 3), img.rel32_target(a + 8))).collect();
+    let [(first, scale), (second, other), ..] = statics[..] else { return Err("the marker's scales weren't found".into()) };
+    if scale != other || !img.contains(first) || !img.contains(second) {
+        return Err("the marker isn't scaled as this was made for".into());
+    }
+    // `mov rcx,rdi; movaps xmm1,xmm6; call`: the size, then the line height right before the colour
+    let (at, size) = after(flag, &[0x48, 0x89, 0xf9, 0x0f, 0x28, 0xce]).ok_or("the marker's text size wasn't found")?;
+    let (at, height) = after(at, &[0x48, 0x89, 0xf9, 0x0f, 0x28, 0xce]).ok_or("the marker's line height wasn't found")?;
+    if at + 6 != colour {
+        return Err("the marker's line height isn't where this was made for".into());
+    }
+    let set_colour = img.rel32_target(colour + 0x15);
+    // The text goes into a second div: `call div; ...; mov rcx,rax; call text`
+    let inner = (colour..end - 5).find(|&a| bytes(a, 1) == [0xe8] && img.rel32_target(a + 1) == div).ok_or("the marker's text wasn't found")?;
+    let (_, text) = after(inner + 5, &[0x48, 0x89, 0xc1]).ok_or("the marker's text wasn't found")?;
+
+    // The marker's setters are all of one kind
+    let kind = style_of(img, left).ok_or("the marker's margin isn't set as this was made for")?;
+    if [size, height].iter().any(|&f| style_of(img, f) != Some(kind)) {
+        return Err("the marker's setters aren't the ones this was made for".into());
+    }
+
+    // overflow: hidden, both ways, on the same kind of style as `flex`
+    let pat = format!("{}?? ?? ?? ?? 90 c6 80 ?? ?? 00 00 02 48 8d 4d f0 e8 ?? ?? ?? ?? 90 c6 80 ?? ?? 00 00 02 48 8b 45 f0", hex(&SETTER_HEAD));
+    let field = |a: usize| u16::from_le_bytes([*(a as *const u8), *((a + 1) as *const u8)]);
+    let hidden: Vec<usize> = img.find_text_hex(&pat).into_iter().filter(|&f| img.rel32_target(f + 0x1d) == flex.style && field(f + 0x35) == field(f + 0x24) + 1).collect();
+    let [hidden] = hidden[..] else { return Err(format!("overflow: hidden: {} found", hidden.len())) };
+
+    let bar = find_bar(img, kind, set_colour, hsla, subtle);
+    if let Err(e) = &bar {
+        log(&format!("notes: no line down their left: {e}"));
+    }
+    let px = |f: usize| std::mem::transmute::<usize, unsafe extern "win64" fn(usize, f32) -> usize>(f);
+    Ok(NoteLook {
+        space: std::mem::transmute::<usize, unsafe extern "win64" fn(u8) -> f32>(space),
+        left: px(left),
+        size: px(size),
+        height: px(height),
+        colour: std::mem::transmute::<usize, unsafe extern "win64" fn(usize, u32) -> usize>(set_colour),
+        text: std::mem::transmute::<usize, unsafe extern "win64" fn(usize, *const [u8; 24]) -> usize>(text),
+        flag: std::mem::transmute::<usize, unsafe extern "win64" fn() -> u8>(img.rel32_target(flag + 1)),
+        scale: std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> f32>(scale),
+        scales: (first, second),
+        hidden: std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(hidden),
+        muted,
+        bar: bar.ok(),
+    })
+}
+
+/// A 1 px left border and its colour, among the setters of the marker's `kind`
+unsafe fn find_bar(img: &Image, kind: usize, set_colour: usize, hsla: usize, subtle: u32) -> Result<Bar, String> {
+    let of_kind = |a: usize| img.function_start(a).filter(|&f| style_of(img, f) == Some(kind));
+    let disp = |a: usize| std::ptr::read_unaligned(a as *const u32);
+
+    // A border all around writes four widths of 1 px (top, right, bottom, left, 8 bytes each)
+    let px1: [u8; 16] = [0, 0, 0, 0, 0, 0, 0x80, 0x3f, 0, 0, 0, 0, 0, 0, 0x80, 0x3f];
+    let all: Vec<u32> = img
+        .find_text_hex("0f 28 05 ?? ?? ?? ?? 0f 11 80 ?? ?? 00 00 0f 11 80 ?? ?? 00 00")
+        .into_iter()
+        .filter(|&a| {
+            let v = img.rel32_target(a + 3);
+            disp(a + 17) == disp(a + 10) + 16 && img.contains(v) && img.contains(v + 16) && bytes(v, 16) == px1 && of_kind(a).is_some()
+        })
+        .map(|a| disp(a + 10))
+        .collect();
+    let [widths] = all[..] else { return Err(format!("a border: {} found", all.len())) };
+    // The left one alone: `mov rcx,1 px; mov [rax+left],rcx`
+    let left = widths + 24;
+    let border: Vec<usize> = img.find_text_hex(&format!("48 b9 00 00 00 00 00 00 80 3f 48 89 88 {}", hex(&left.to_le_bytes()))).into_iter().filter_map(of_kind).collect();
+    let [border] = border[..] else { return Err(format!("a left border: {} found", border.len())) };
+
+    // Its colour: the setter shaped as the text's colour's (`call hsla; ...; call setter`), whose
+    // setter writes a colour (Some, then 16 bytes) of the same kind of style. The only other one.
+    let (start, end) = img.function_bounds(set_colour).ok_or("the text's colour has no function")?;
+    let shape = bytes(set_colour, (end - start).min(0x60));
+    let calls: Vec<usize> = (0..shape.len().saturating_sub(5)).filter(|&i| shape[i] == 0xe8 && shape[i + 5] == 0x90).collect();
+    let [first, second] = calls[..] else { return Err("the text's colour isn't set as this was made for".into()) };
+    let pat: String = shape.iter().enumerate().map(|(i, b)| if (first + 1..first + 5).contains(&i) || (second + 1..second + 5).contains(&i) { "?? ".into() } else { format!("{b:02x} ") }).collect();
+    let writes_colour = |f: usize| {
+        let end = img.function_bounds(f).map_or(f, |b| b.1.min(f + 0x100));
+        (f..end.saturating_sub(20)).any(|a| {
+            let b = bytes(a, 20);
+            b[..2] == [0xc7, 0x80] && b[6..10] == [1, 0, 0, 0] && b[10..13] == [0x0f, 0x10, 0x06] && b[13..16] == [0x0f, 0x11, 0x80] && disp(a + 16) == disp(a + 2) + 4
+        })
+    };
+    let colours: Vec<usize> = img
+        .find_text_hex(pat.trim())
+        .into_iter()
+        .filter(|&f| f != set_colour && img.rel32_target(f + first + 1) == hsla)
+        .filter(|&f| {
+            let to = img.rel32_target(f + second + 1);
+            style_of(img, to) == Some(kind) && writes_colour(to)
+        })
+        .collect();
+    let [colour] = colours[..] else { return Err(format!("a border's colour: {} found", colours.len())) };
+    Ok(Bar {
+        border: std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(border),
+        colour: std::mem::transmute::<usize, unsafe extern "win64" fn(usize, u32) -> usize>(colour),
+        subtle,
+    })
 }
 
 /// What `setup` found
@@ -503,12 +792,24 @@ unsafe fn find(img: &Image) -> Result<Found, String> {
         return Err("the message text's builder isn't the one this was made for".into());
     }
 
-    // flex: a call in the text builder; flex-direction: column, the setter on the same style
-    let flex_at = (start..end).filter(|&a| is_call(a)).map(call).find_map(|f| setter(img, f, DISPLAY, 1).map(|g| (f, g)));
-    let (flex, getter) = flex_at.ok_or("display: flex wasn't found")?;
-    let head: String = SETTER_HEAD.iter().map(|b| format!("{b:02x} ")).collect();
-    let col_pat = format!("{head}?? ?? ?? ?? 90 c6 80 {:02x} {:02x} 00 00 01 48 8b 45 f0", DIRECTION as u8, DIRECTION >> 8);
-    let col = img.find_text_hex(&col_pat).into_iter().find(|&f| setter(img, f, DIRECTION, 1) == Some(getter)).ok_or("flex-direction: column wasn't found")?;
+    // flex: what the text builder calls first on a div it just made; flex-direction: column, what
+    // Phoenix calls most right after it
+    let calls_in: Vec<usize> = (start..end).filter(|&a| is_call(a)).map(call).collect();
+    let flex = calls_in.windows(2).filter(|w| w[0] == div).find_map(|w| setter(img, w[1]).filter(|s| s.value == FLEX).map(|s| (w[1], s)));
+    let (flex, flex_is) = flex.ok_or("display: flex wasn't found")?;
+    let col = column_setter(img, flex, flex_is).ok_or("flex-direction: column wasn't found")?;
+
+    // Without them notes are plain markers
+    let element_end = img.function_bounds(element).map_or(colour + 0x100, |b| b.1);
+    let subtle = img.token_index(b"border-subtle").and_then(|i| u32::try_from(colours + i * 4).ok()).ok_or("border-subtle wasn't found".to_string());
+    let look = match subtle {
+        Ok(subtle) => find_look(img, element, element_end, colour, div, hsla, flex_is, muted as u32, subtle),
+        Err(e) => Err(e),
+    };
+    match &look {
+        Ok(l) => log(&format!("notes: styled with {:#x}, {:#x}, line down the left: {}", l.size as usize - img.base, l.text as usize - img.base, l.bar.as_ref().map_or("no".into(), |b| format!("{:#x}, {:#x}", b.border as usize - img.base, b.colour as usize - img.base)))),
+        Err(e) => log(&format!("notes: plain, {e}")),
+    }
 
     let t = std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>;
     let calls = Calls {
@@ -524,12 +825,14 @@ unsafe fn find(img: &Image) -> Result<Found, String> {
         flag: 0,
         ptr_slot: 0,
         critical,
+        look: look.ok(),
     };
     Ok(Found { pair, colour, style: style + 7, column, style_at, ctx_at, render, calls })
 }
 
 unsafe fn setup(img: &Image, apply: bool) -> Result<(), String> {
     let f = find(img)?;
+    log(&format!("notes: a column is made by {:#x}, {:#x}", f.calls.flex as usize - img.base, f.calls.column as usize - img.base));
     if !apply {
         return Ok(());
     }
@@ -736,6 +1039,7 @@ mod tests {
             flag: 0,
             ptr_slot: 0,
             critical: 0xd20,
+            look: None,
         };
         let f = super::Found { pair: 0x1_47f7_dcdd, colour: 0x1_4817_5031, style: 0x1_47e6_8e28, column: 0x1_47e6_923d, style_at: 0x70, ctx_at: 0xf0, render: None, calls };
         let s = super::Slots { label_for: cave + 0xf00, flag: cave + 0xf08, ptr: cave + 0xf10, colour: cave + 0xf18, child: cave + 0xf20, notes: cave + 0xf28 };
@@ -745,5 +1049,43 @@ mod tests {
         assert_eq!(code.c, cave);
         assert!(code.d > code.c && code.e > code.d && code.n > code.e && code.n < cave + code.code.len());
         std::fs::write(std::env::temp_dir().join("evi_label_cave.bin"), &code.code).unwrap();
+    }
+
+    #[test]
+    fn a_version_is_a_time_and_its_text() {
+        use super::Shown::*;
+        let lines = [("Edited from", "Edited from", false), ("6:57 PM", "6:57 PM", false), ("one\ntwo", "one\ntwo", true), ("7:01 PM", "7:01 PM", false), ("three", "three", true)];
+        assert_eq!(super::shown(&lines), [Caption("Edited from"), Version("6:57 PM", "one\ntwo"), Version("7:01 PM", "three")]);
+        assert_eq!(super::shown(&[("old (edited)", "6:57 PM", false), ("x", "x", true)][..1]), [Marker("old (edited)", "6:57 PM")]);
+        assert_eq!(super::shown(&[("alone", "alone", true)]), [Caption("alone")]);
+    }
+
+    #[test]
+    fn a_setter_says_what_it_writes() {
+        let tail = [0x90, 0xc6, 0x80, 0x78, 0x02, 0x00, 0x00, 0x01, 0x48, 0x8b, 0x45, 0xf0];
+        assert_eq!(super::setter_tail(&tail), Some((1, 0x278)));
+        let mut other = tail;
+        other[1] = 0xc7;
+        assert_eq!(super::setter_tail(&other), None);
+        assert_eq!(super::setter_tail(&tail[..11]), None);
+    }
+
+    /// The counts are 2.0.102170's; the places are made up, as another build could have them
+    #[test]
+    fn column_is_what_follows_flex_not_position() {
+        let s = |field, value| super::Setter { style: 7, field, value };
+        let flex = s(0x30, 1);
+        let mut after = std::collections::HashMap::from([
+            ((1, s(0x44, 4)), 254), // align-items: center
+            ((2, s(0x40, 1)), 227), // flex-direction: column
+            ((3, s(0x41, 1)), 40),  // flex-wrap: wrap
+            ((4, s(0x12, 1)), 2),   // position: absolute
+            ((5, super::Setter { style: 8, field: 0x40, value: 1 }), 900), // another element's
+        ]);
+        assert_eq!(super::pick_column(flex, &after), Some(2));
+        // Not clear: no lines rather than lines in the wrong place
+        after.insert((3, s(0x41, 1)), 100);
+        assert_eq!(super::pick_column(flex, &after), None);
+        assert_eq!(super::pick_column(flex, &std::collections::HashMap::new()), None);
     }
 }

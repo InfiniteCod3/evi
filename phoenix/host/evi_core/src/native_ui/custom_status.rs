@@ -7,6 +7,11 @@
 //!
 //! What your own status was before a plugin's first write is kept on disk per plugin and account, so
 //! it comes back when the plugin lets go, stops, or starts again after Discord closed mid-song.
+//!
+//! Discord takes about five saves of your settings at once and then one every 12 s, too few for a
+//! status that changes with every line of a song. So a plugin's status goes into Phoenix's own copy
+//! of your settings, as an event, and out with your presence (presence.rs), as when Discord's own
+//! client changes it. The save follows now and then, for your other devices.
 use super::messages_http::{self, HttpOpError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,9 +25,16 @@ use std::{
 const STATUS_FIELD: u32 = 11;
 const CUSTOM_FIELD: u32 = 2;
 /// How long Discord's last answer is trusted without an event saying otherwise
-const FRESH: Duration = Duration::from_secs(60);
-/// How many of a plugin's last texts are known as its own
-const REMEMBERED: usize = 32;
+const FRESH: Duration = Duration::from_secs(600);
+/// How many of a plugin's last texts are known as its own: more than go by between two saves
+const REMEMBERED: usize = 64;
+/// How often a status that keeps changing is saved. Discord allows one every 12 s, and your own
+/// changes to settings need some of that too.
+const SAVE_EVERY: Duration = Duration::from_secs(20);
+/// After Discord refused a save without saying for how long
+const REFUSED_FOR: Duration = Duration::from_secs(30);
+/// Phoenix hears of a save as an event of its own
+const ECHO: Duration = Duration::from_millis(700);
 
 /// One custom status, as Discord stores it
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +235,11 @@ impl Owner {
         self.written.iter().any(|w| w.same(c))
     }
 
+    /// What's up: the plugin's own even when it ran out meanwhile, since no newer one was saved
+    fn up(&self, custom: Custom, now: u64) -> Option<Custom> {
+        if self.wrote(&custom) { Some(custom) } else { custom.live(now) }
+    }
+
     /// Before writing `next` over `current`: whose is it, and what's to be given back later
     fn before_write(&mut self, current: Option<&Custom>, next: &Custom, now: u64) {
         match current {
@@ -351,8 +368,11 @@ fn write(account: u64, status: &[u8]) -> Result<(), HttpOpError> {
             Ok(())
         }
         Err(e) => {
-            // It may or may not have arrived
-            known().1 = None;
+            // Refused is refused: what's known still holds, and asking again would wait for as long
+            // as Discord refuses. Anything else may or may not have arrived.
+            if !e.status.is_some_and(|s| (400..500).contains(&s)) {
+                known().1 = None;
+            }
             Err(e)
         }
     }
@@ -389,6 +409,112 @@ pub(crate) fn reset() {
     let mut k = known();
     k.0 += 1;
     k.1 = None;
+    drop(k);
+    saves().want = None;
+    super::presence::try_again();
+}
+
+// ---- Live ---------------------------------------------------------------------------------------
+
+/// Into Phoenix's own copy of your settings, and out with your presence. False when this build or
+/// this moment can't: then only a save shows it.
+fn show(account: u64, status: &[u8]) -> bool {
+    if !super::presence::available() || !crate::inject::ready() {
+        return false;
+    }
+    let mut settings = Vec::with_capacity(status.len() + 4);
+    push_bytes(&mut settings, STATUS_FIELD, status);
+    let event = json!({ "settings": { "proto": crate::secret::b64(&settings), "type": 1 }, "partial": true });
+    let shown = crate::inject::dispatch(Some(&account.to_string()), "USER_SETTINGS_PROTO_UPDATE", &event.to_string());
+    match shown {
+        Ok(()) => {
+            super::presence::changed();
+            true
+        }
+        Err(e) => {
+            crate::log(&format!("custom_status: Phoenix didn't take it: {e}"));
+            false
+        }
+    }
+}
+
+struct Saves {
+    /// What should be saved: the newest that was shown
+    want: Option<(u64, Custom)>,
+    /// A thread is waiting to save it
+    waiting: bool,
+    due: Option<Instant>,
+}
+static SAVES: Mutex<Saves> = Mutex::new(Saves { want: None, waiting: false, due: None });
+/// One save at a time. Taken after OWNERS, never before it.
+static SAVING: Mutex<()> = Mutex::new(());
+
+fn saves() -> std::sync::MutexGuard<'static, Saves> {
+    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn saving() -> std::sync::MutexGuard<'static, ()> {
+    SAVING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// When the next save may be, `now` one ended like this
+fn next_save(result: &Result<(), HttpOpError>, now: Instant) -> Instant {
+    now + match result {
+        Err(e) if e.status == Some(429) => e.retry_after_ms.map_or(REFUSED_FOR, Duration::from_millis).max(SAVE_EVERY),
+        _ => SAVE_EVERY,
+    }
+}
+
+/// Saves what's shown once it's due, as it is by then
+fn save_soon(account: u64, custom: Custom) {
+    let due = {
+        let mut s = saves();
+        s.want = Some((account, custom));
+        if s.waiting {
+            return;
+        }
+        s.waiting = true;
+        s.due
+    };
+    let saver = std::thread::Builder::new().name("evi-status-save".into()).spawn(move || {
+        if let Some(due) = due {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        let saved = save_wanted();
+        saves().waiting = false;
+        // The save comes back as an event with the line it held, over one that was shown since
+        if let Some((account, custom)) = saved {
+            std::thread::sleep(ECHO);
+            let newer = saves().want.clone().filter(|(a, c)| *a == account && !c.same(&custom));
+            if let Some((_, c)) = newer {
+                let status = known().1.as_ref().filter(|k| k.account == account).map(|k| k.status.clone());
+                if let Some(bytes) = status.and_then(|s| with_custom(&s, Some(&c), unix_ms())) {
+                    show(account, &bytes);
+                }
+            }
+        }
+    });
+    if saver.is_err() {
+        saves().waiting = false;
+    }
+}
+
+fn save_wanted() -> Option<(u64, Custom)> {
+    let _one = saving();
+    let (account, custom) = saves().want.clone()?;
+    if crate::discord::confirmed() != Some(account) {
+        return None;
+    }
+    let now = unix_ms();
+    custom.clone().live(now)?;
+    let result = read(account).and_then(|status| write(account, &with_custom(&status, Some(&custom), now).ok_or_else(unknown_layout)?));
+    saves().due = Some(next_save(&result, Instant::now()));
+    match result {
+        Ok(()) => Some((account, custom)),
+        Err(e) => {
+            crate::log(&format!("custom_status: not saved, tried again later: {}", e.format_for_plugin()));
+            None
+        }
+    }
 }
 
 fn shown(c: Option<&Custom>) -> Value {
@@ -402,33 +528,46 @@ fn shown(c: Option<&Custom>) -> Value {
     })
 }
 
-/// Puts a plugin's status up, after noting what was there
+/// Puts a plugin's status up, after noting what was there. `live` in the answer: it was shown at
+/// once and is saved later, so the next may follow as soon as there is one.
 pub(crate) fn set(plugin: &str, account: u64, next: Custom, alive: impl Fn() -> bool) -> Result<Value, HttpOpError> {
     let mut guard = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
     let owners = guard.get_or_insert_with(load_owners);
     let status = read(account)?;
     let now = unix_ms();
-    let current = custom_of(&status).ok_or_else(unknown_layout)?.live(now);
+    let custom = custom_of(&status).ok_or_else(unknown_layout)?;
     let bytes = with_custom(&status, Some(&next), now).ok_or_else(unknown_layout)?;
     // Its plugin was turned off or the account changed while Discord answered
     if !alive() {
         return Err(error("the plugin stopped"));
     }
     let owner = owners.entry(owner_key(plugin, account)).or_default();
+    let current = owner.up(custom, now);
     owner.before_write(current.as_ref(), &next, now);
     let saved = owner.saved.clone();
     save_owners(owners)?;
-    write(account, &bytes)?;
-    Ok(json!({ "saved": shown(saved.as_ref()) }))
+    let live = show(account, &bytes);
+    if live {
+        save_soon(account, next);
+    } else {
+        let _one = saving();
+        write(account, &bytes)?;
+    }
+    Ok(json!({ "saved": shown(saved.as_ref()), "live": live }))
 }
 
 /// Takes the custom status away, whoever set it
 pub(crate) fn clear(plugin: &str, account: u64) -> Result<Value, HttpOpError> {
     let mut guard = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
     let owners = guard.get_or_insert_with(load_owners);
+    saves().want = None;
+    // A save under way ends first, or it would land on top
+    let _one = saving();
     let status = read(account)?;
+    let none = with_custom(&status, None, unix_ms()).ok_or_else(unknown_layout)?;
+    show(account, &none);
     if !custom_of(&status).ok_or_else(unknown_layout)?.is_empty() {
-        write(account, &with_custom(&status, None, unix_ms()).ok_or_else(unknown_layout)?)?;
+        write(account, &none)?;
     }
     owners.remove(&owner_key(plugin, account));
     let _ = save_owners(owners);
@@ -443,12 +582,23 @@ pub(crate) fn restore(plugin: &str, account: u64) -> Result<Value, HttpOpError> 
     let Some(owner) = owners.get(&key) else {
         return Ok(json!({ "restored": Value::Null, "changed": false }));
     };
+    saves().want = None;
+    // A save under way ends first, or it would land on top
+    let _one = saving();
     let status = read(account)?;
     let now = unix_ms();
-    let current = custom_of(&status).ok_or_else(unknown_layout)?.live(now);
+    let current = owner.up(custom_of(&status).ok_or_else(unknown_layout)?, now);
     let back = owner.give_back(current.as_ref(), now);
-    if let Some(custom) = &back {
-        write(account, &with_custom(&status, custom.as_ref(), now).ok_or_else(unknown_layout)?)?;
+    match &back {
+        Some(custom) => {
+            let bytes = with_custom(&status, custom.as_ref(), now).ok_or_else(unknown_layout)?;
+            show(account, &bytes);
+            write(account, &bytes)?;
+        }
+        // Never saved, only shown: what Discord has is yours
+        None => {
+            show(account, &status);
+        }
     }
     owners.remove(&key);
     let _ = save_owners(owners);
@@ -572,6 +722,40 @@ mod tests {
         assert_eq!(o.give_back(Some(&c("line", NOW + 60_000)), NOW + 20), Some(None));
         assert_eq!(c("x", NOW).live(NOW), None);
         assert_eq!(Custom::default().live(NOW), None);
+    }
+
+    #[test]
+    fn a_line_that_ran_out_unsaved_is_still_the_plugins() {
+        let mine = c("on holiday", 0);
+        let mut o = Owner::default();
+        o.before_write(Some(&mine), &c("line 1", NOW + 60_000), NOW);
+        // Discord refused to save for over a minute, while lines went on being shown
+        let now = NOW + 70_000;
+        let up = o.up(c("line 1", NOW + 60_000), now);
+        o.before_write(up.as_ref(), &c("line 9", now + 60_000), now);
+        assert_eq!(o.saved, Some(mine.clone()));
+        let up = o.up(c("line 1", NOW + 60_000), now);
+        assert_eq!(o.give_back(up.as_ref(), now), Some(Some(mine)));
+        assert_eq!(o.up(c("someone's", NOW), now), None, "another's that ran out is gone");
+    }
+
+    #[test]
+    fn a_line_only_shown_leaves_yours_where_it_is() {
+        let mine = c("on holiday", 0);
+        let mut o = Owner::default();
+        o.before_write(Some(&mine), &c("line 1", NOW + 60_000), NOW);
+        assert_eq!(o.give_back(Some(&mine), NOW + 1_000), None);
+    }
+
+    #[test]
+    fn saves_keep_their_distance() {
+        let now = Instant::now();
+        let refused = |ms| Err(HttpOpError { status: Some(429), code: None, retry_after_ms: ms, message: String::new() });
+        assert_eq!(next_save(&Ok(()), now), now + SAVE_EVERY);
+        assert_eq!(next_save(&refused(Some(1_000)), now), now + SAVE_EVERY);
+        assert_eq!(next_save(&refused(Some(90_000)), now), now + Duration::from_secs(90));
+        assert_eq!(next_save(&refused(None), now), now + REFUSED_FOR);
+        assert!(SAVE_EVERY > Duration::from_secs(12));
     }
 
     #[test]

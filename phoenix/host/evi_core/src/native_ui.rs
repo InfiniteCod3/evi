@@ -15,6 +15,7 @@ use windows::Win32::System::{
 pub(crate) mod channels;
 pub(crate) mod composer_actions;
 pub(crate) mod custom_status;
+pub(crate) mod presence;
 pub(crate) mod discord_ops;
 pub(crate) mod fonts;
 pub(crate) mod gifs;
@@ -300,18 +301,19 @@ pub(crate) unsafe fn finalize(img: &Image) {
 
 static SCANNED_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// Installs the 6 signature/string-scanned native integrations (`scans.rs` cached; build-independent).
+/// Installs the 7 signature/string-scanned native integrations (`scans.rs` cached; build-independent).
 pub(crate) unsafe fn install_scanned(img: &Image) {
     if SCANNED_INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let items: [(&str, Result<(), String>); 6] = [
+    let items: [(&str, Result<(), String>); 7] = [
         ("native_commands", crate::native_commands::install(img)),
         ("native_font_families", fonts::install(img)),
         ("native_message_sound", notifications::install(img)),
         ("native_share_picker", voice::install(img)),
         ("native_navigation", navigation::install(img)),
         ("native_identify", identify::install(img)),
+        ("native_presence", presence::install(img)),
     ];
     for (name, res) in items {
         let ok = res.is_ok();
@@ -336,6 +338,7 @@ pub(crate) unsafe fn check(img: &Image) -> Vec<(&'static str, &'static str, Resu
         ("native_share_picker", "", voice::find(img).map(|f| crate::log(&format!("voice: stream label {:#x}", f - img.base)))),
         ("native_navigation", "native_navigation", navigation::find(img).map(|f| crate::log(&format!("navigation: open {:#x}", f - img.base)))),
         ("native_identify", "identify_properties", identify::find(img).map(|(f, d)| crate::log(&format!("identify: serialize {:#x}, dealloc {:?}", f - img.base, d.map(|a| a - img.base))))),
+        ("native_presence", "native_presence", presence::find(img).map(|f| crate::log(&format!("presence: send {:#x}", f - img.base)))),
     ];
     let text = std::slice::from_raw_parts(img.text.0 as *const u8, img.text.1);
     let places = sigs::known(img.id).unwrap_or_else(|| sigs::search(img));

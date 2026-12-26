@@ -375,22 +375,34 @@ unsafe fn read_opt_phx_string(addr: usize) -> Option<String> {
     s.as_str(1, 256).map(str::to_owned)
 }
 
+/// Where a 429's fields after its message start, and how many words of them there are
+pub(super) const RATE_LIMIT_REST: usize = 0x30;
+pub(super) const RATE_LIMIT_WORDS: usize = 9;
+
+/// The wait in a 429's fields: the one that reads as a number of seconds. A pointer, a count or a
+/// flag never does. Two that do, or none, and it isn't known.
+pub(super) fn seconds_among(words: &[u64]) -> Option<u64> {
+    let mut found = words.iter().map(|w| f64::from_bits(*w)).filter(|s| (0.001..=86_400.0).contains(s));
+    match (found.next(), found.next()) {
+        (Some(s), None) => Some((s * 1_000.0).ceil() as u64),
+        _ => None,
+    }
+}
+
 unsafe fn parse_http_error(err_ptr: *const u8) -> HttpOpError {
     if !crate::frame::readable(err_ptr as usize, 0x78) {
         return HttpOpError::unavailable("native HTTP request failed");
     }
     let tag = std::ptr::read_unaligned(err_ptr as *const u64);
     match tag {
-        // RateLimited (HTTP 429): retry_after at +0x08, optional message PhxOptString at +0x18.
+        // RateLimited (HTTP 429): Discord's own error code at +0x08 (an Option), optional message
+        // PhxOptString at +0x18, and how long to wait somewhere after it.
         7 => {
-            let raw_secs = std::ptr::read_unaligned(err_ptr.add(0x08) as *const u64);
-            let raw_nanos = std::ptr::read_unaligned(err_ptr.add(0x10) as *const u32);
-            let retry_after_ms = if raw_secs <= 86_400 && raw_nanos < 1_000_000_000 {
-                Some(raw_secs.saturating_mul(1_000).saturating_add((raw_nanos / 1_000_000) as u64))
-            } else {
-                let f = f64::from_bits(raw_secs);
-                (f.is_finite() && (0.0..=86_400.0).contains(&f)).then_some((f * 1_000.0).ceil() as u64)
-            };
+            let mut words = [0u64; RATE_LIMIT_WORDS];
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = std::ptr::read_unaligned(err_ptr.add(RATE_LIMIT_REST + i * 8) as *const u64);
+            }
+            let retry_after_ms = seconds_among(&words);
             let message = read_opt_phx_string(err_ptr.add(0x18) as usize)
                 .unwrap_or_else(|| "rate limited".into());
             HttpOpError { status: Some(429), code: None, retry_after_ms, message }
@@ -527,8 +539,8 @@ unsafe extern "C" fn msg_http_poll(ptr: *mut u8, cx: *mut u8) -> u8 {
                     resp.body.len()
                 )),
                 Err(e) => crate::log(&format!(
-                    "messages_http: m={} {} err status={:?} code={:?} msg={}",
-                    fut.method, loggable(&fut.path), e.status, e.code, e.message
+                    "messages_http: m={} {} err status={:?} code={:?} wait={:?} msg={}",
+                    fut.method, loggable(&fut.path), e.status, e.code, e.retry_after_ms, e.message
                 )),
             }
             let _ = tx.try_send(outcome);
