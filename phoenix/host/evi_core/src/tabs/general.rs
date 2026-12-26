@@ -1220,8 +1220,7 @@ fn general_pick(save: bool, name: &str) -> Result<Option<PathBuf>, String> {
             let options = dialog.GetOptions()?;
             let extra = if save { FOS_OVERWRITEPROMPT } else { FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST };
             dialog.SetOptions(options | FOS_FORCEFILESYSTEM | extra)?;
-            let owner = (*crate::uia::MAIN.lock().unwrap()).map_or(HWND::default(), |h| HWND(h as _));
-            let _held = crate::uia::Dialog::open();
+            let owner = (*crate::pages::MAIN.lock().unwrap()).map_or(HWND::default(), |h| HWND(h as _));
             if let Err(e) = dialog.Show(owner) {
                 if e.code() == ERROR_CANCELLED.to_hresult() {
                     return Ok(None);
@@ -2431,7 +2430,7 @@ impl Ui {
         let changes = opened.previews[replace as usize].changes;
         let title = if replace { "Replace with this backup?" } else { "Merge this backup?" };
         let body = format!(
-            "{} written to Evi\u{2019}s data folder, which Evi on Discord\u{2019}s desktop app uses too. If Discord\u{2019}s desktop app is open, restart it afterwards so it picks them up.",
+            "{} written to Evi\u{2019}s data folder.",
             if changes == 1 { "1 change is".to_string() } else { format!("{changes} changes are") }
         );
         let mut over = Vec::new();

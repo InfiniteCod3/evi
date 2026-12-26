@@ -10,9 +10,10 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_menu_tree",
         active: &READY,
+        layout: Default::default(),
+        uses: &[0x0699_01c0, 0x08bd_9ba2, 0x0dce_5663],
         sites: vec![],
         hook: None,
-        slots: &[],
         data: &[(0x14932ffe, b"upload-file")],
         evidence: &[
             (0x08d4c069, &[0x49, 0x8b, 0x45, 0, 0x48, 0x83, 0xe8, 2, 0xb9, 1, 0, 0, 0, 0x48, 0xf, 0x42, 0xc1]),

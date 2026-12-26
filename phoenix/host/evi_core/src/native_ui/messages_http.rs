@@ -15,7 +15,7 @@
 //! `size = 0` so Tokio delegates deallocation exclusively to our Rust `drop_in_place`, while all
 //! Phoenix-owned buffers (`RequestOptions`, JSON `Map`/`String` body, `inner` `BoxFuture`, and
 //! response `bytes::Bytes`) are allocated and dropped exclusively through Phoenix's own helpers.
-use super::{history_ops::{slot, CLIENT_HTTP}, *};
+use super::{quests::KeptClient, *};
 use crate::gpui_abi::PhxString;
 use serde_json::Value;
 use std::{
@@ -27,7 +27,9 @@ use std::{
 
 static READY: AtomicBool = AtomicBool::new(false);
 
-// Offsets in 2.0.101989, used as names (sigs.rs finds them in the build that's running).
+// Offsets in 2.0.101989, used as names (places/ finds them in the build that's running).
+/// A quest heartbeat's call: `mov ecx, 0x7e0; add rcx, [client]`, where the client keeps its `HttpClient`
+pub(super) const CLIENT_HTTP: usize = 0x10bc_7520;
 const CLIENT_SPAWN_FN: usize = 0x0c29_25e0;
 const BOX_FUTURE_DROP_FN: usize = 0x0000_4a90;
 const HTTP_ERR_MATCH_FN: usize = 0x0f00_b0f0;
@@ -38,7 +40,6 @@ const RAW_HTTP_BOX_NEW_FN: usize = 0x0d4f_4818;
 const RAW_HTTP_POLL_FN: usize = 0x0d61_eef0;
 const SEND_NO_BODY_FN: usize = 0x0d6b_f357;
 const SEND_JSON_FN: usize = 0x0d6b_ceb2;
-const GET_MSGS_WRAPPER_FN: usize = 0x0d2f_c930;
 const PATCH_WRAPPER_FN: usize = 0x0d2f_c980;
 const METHOD_MATCH_DISPATCH: usize = 0x0d62_1bf0;
 
@@ -334,6 +335,7 @@ struct MessageHttpFuture {
     path: String,
     _opts: OwnedPhxOpts,
     _body: Option<OwnedPhxJsonMap>,
+    _client: KeptClient,
     tx: Option<SyncSender<Result<HttpResponse, HttpOpError>>>,
 }
 
@@ -376,12 +378,12 @@ unsafe fn read_opt_phx_string(addr: usize) -> Option<String> {
 }
 
 /// Where a 429's fields after its message start, and how many words of them there are
-pub(super) const RATE_LIMIT_REST: usize = 0x30;
-pub(super) const RATE_LIMIT_WORDS: usize = 9;
+const RATE_LIMIT_REST: usize = 0x30;
+const RATE_LIMIT_WORDS: usize = 9;
 
 /// The wait in a 429's fields: the one that reads as a number of seconds. A pointer, a count or a
 /// flag never does. Two that do, or none, and it isn't known.
-pub(super) fn seconds_among(words: &[u64]) -> Option<u64> {
+fn seconds_among(words: &[u64]) -> Option<u64> {
     let mut found = words.iter().map(|w| f64::from_bits(*w)).filter(|s| (0.001..=86_400.0).contains(s));
     match (found.next(), found.next()) {
         (Some(s), None) => Some((s * 1_000.0).ceil() as u64),
@@ -389,7 +391,7 @@ pub(super) fn seconds_among(words: &[u64]) -> Option<u64> {
     }
 }
 
-unsafe fn parse_http_error(err_ptr: *const u8) -> HttpOpError {
+pub(super) unsafe fn parse_http_error(err_ptr: *const u8) -> HttpOpError {
     if !crate::frame::readable(err_ptr as usize, 0x78) {
         return HttpOpError::unavailable("native HTTP request failed");
     }
@@ -601,10 +603,11 @@ fn spawn_raw_http(
     let (tx, rx) = mpsc::sync_channel::<Result<HttpResponse, HttpOpError>>(1);
     let spawned = super::history_ops::with_client_within(CLIENT_WAIT, |client| unsafe {
         let arc_inner = client.read() as usize;
-        if arc_inner == 0 || !crate::frame::readable(arc_inner + slot(&CLIENT_HTTP), 8) {
+        let http = arc_inner + value(CLIENT_HTTP, 0x7e0);
+        if arc_inner == 0 || !crate::frame::readable(http, 8) {
             return false;
         }
-        let http = (arc_inner + slot(&CLIENT_HTTP)) as *const u8;
+        let http = http as *const u8;
         let opts = OwnedPhxOpts::new();
         let body = match &content_owned {
             Some((key, text)) => match OwnedPhxJsonMap::new_text(key, text) {
@@ -636,6 +639,7 @@ fn spawn_raw_http(
             path,
             _opts: opts,
             _body: body,
+            _client: KeptClient::new(arc_inner),
             tx: Some(tx),
         });
         let raw = Box::into_raw(wrapper) as *mut u8;
@@ -671,10 +675,6 @@ pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire) && super::history_ops::available()
 }
 
-static SLOTS: [Slot; 1] = [
-    Slot::new(0x7e0, &CLIENT_HTTP),
-];
-
 pub(super) fn group() -> Group {
     Group {
         name: "native_messages_http",
@@ -682,10 +682,13 @@ pub(super) fn group() -> Group {
         sites: vec![],
         hook: None,
         data: &[],
-        slots: &SLOTS,
+        layout: Layout { values: &[CLIENT_HTTP], ..Default::default() },
+        uses: &[
+            CLIENT_SPAWN_FN, BOX_FUTURE_DROP_FN, HTTP_ERR_DROP_FN, HEADER_MAP_DROP_FN, RAW_HTTP_BOX_NEW_FN, REQUEST_OPTS_NEW_FN, REQUEST_OPTS_DROP_FN,
+            MAP_NEW_FN, MAP_INSERT_FN, VAL_FROM_STR_FN, VAL_DROP_FN, PHX_ALLOC_FN,
+        ],
         evidence: &[
-            // A quest heartbeat's call: `mov ecx, 0x7e0; add rcx, [client]`, the client's `HttpClient`
-            (0x10bc_7520, &[0xb9, 0xe0, 0x07, 0x00, 0x00, 0x48, 0x03, 0x08, 0x49, 0x89, 0xd8, 0xe8]),
+            (CLIENT_HTTP, &[0xb9, 0xe0, 0x07, 0x00, 0x00, 0x48, 0x03, 0x08, 0x49, 0x89, 0xd8, 0xe8]),
             (
                 CLIENT_SPAWN_FN,
                 &[
@@ -750,13 +753,6 @@ pub(super) fn group() -> Group {
                 ],
             ),
             (
-                GET_MSGS_WRAPPER_FN,
-                &[
-                    0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x89, 0xd0, 0x48, 0x89, 0xce, 0x48, 0x8b,
-                    0x4c, 0x24, 0x60, 0x48, 0x89, 0x4c, 0x24, 0x28, 0x48, 0xc7, 0x44,
-                ],
-            ),
-            (
                 PATCH_WRAPPER_FN,
                 &[
                     0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x89, 0xd0, 0x48, 0x89, 0xce, 0x0f, 0x28,
@@ -770,13 +766,8 @@ pub(super) fn group() -> Group {
                     0xc8, 0xff, 0xe0, 0x48, 0x8d, 0x05, 0x51, 0x94, 0xa7, 0x0a, 0xe9,
                 ],
             ),
-            (
-                REQUEST_OPTS_NEW_FN,
-                &[
-                    0x48, 0x89, 0xc8, 0x31, 0xc9, 0x48, 0x89, 0x88, 0xd0, 0x00, 0x00, 0x00, 0x41,
-                    0xb8, 0x08, 0x00, 0x00, 0x00, 0x4c, 0x89, 0x80, 0xd8, 0x00, 0x00,
-                ],
-            ),
+            // (One of the tiniest functions: places/ compares all of it to find it, and knows only where it starts)
+            (REQUEST_OPTS_NEW_FN, &[0x48, 0x89, 0xc8]),
             (
                 REQUEST_OPTS_DROP_FN,
                 &[
@@ -1056,8 +1047,7 @@ mod tests {
         assert_eq!(g.name, "native_messages_http");
         assert!(g.sites.is_empty());
         assert!(g.hook.is_none());
-        assert_eq!(g.evidence.len(), 24);
-        assert!(g.verify_text(&sigs::Places::reference(), 0, &[]).is_err());
+        assert_eq!(g.evidence.len(), 23);
 
         // Exact struct sizes & vtable invariants verified from Phoenix 2.0.101989 disassembly.
         assert_eq!(std::mem::size_of::<RawHttpInput>(), RAW_HTTP_INPUT_LEN);

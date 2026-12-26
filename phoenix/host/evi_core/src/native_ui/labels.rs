@@ -14,36 +14,24 @@ const ROW: usize = 0x03be_676b;
 const RETAINED: usize = 0x0004_3eb7;
 const FRIEND: usize = 0x0a41_b46e;
 
-// Where these row builders keep what the adapters below read (frame offsets, and the name's in the row)
-pub(super) static RETAINED_ID: AtomicUsize = AtomicUsize::new(0x560);
-static RETAINED_NAME: AtomicUsize = AtomicUsize::new(0x90);
-static FRIEND_INFO: AtomicUsize = AtomicUsize::new(0x3978);
-pub(super) static GUILD_ID: AtomicUsize = AtomicUsize::new(0x10a8);
-pub(super) static GUILD_INFO: AtomicUsize = AtomicUsize::new(0x1068);
-
-static SLOTS: [Slot; 8] = [
-    Slot::new(0x560, &RETAINED_ID),
-    Slot::new(0x90, &RETAINED_NAME),
-    Slot::new(0x3978, &FRIEND_INFO),
-    Slot::beside(0x3980, 0x3978),
-    Slot::beside(0x3988, 0x3978),
-    Slot::new(0x10a8, &GUILD_ID),
-    Slot::new(0x1068, &GUILD_INFO),
-    Slot::beside(0x1070, 0x1068),
-];
-
 pub(super) fn group() -> Group {
     Group {
         name: "lookup",
         active: &READY,
+        layout: Layout {
+            moves: &[&[0x015a_dc65], &[0x03c2_082f], &[0x03c2_180a, 0x03c2_18b2, 0x03c2_18b9], &[0x0a41_b47d], &[0x02a7_aa8a], &[0x02a7_aa8e], &[0x02a7_aacd], &[0x02a7_aae2], &[0x026b_20e7, 0x026b_20f8]],
+            // A friend row's name (two words) and user, and a guild's name, are read as one
+            apart: &[(0x02a7_ab18, 0x02a7_ab1f), (0x02a7_ab18, 0x02a7_aac6), (0x026b_20ff, 0x026b_2106)],
+            ..Default::default()
+        },
+        uses: &[],
         sites: vec![
             Site::new(0x015b_1135, DM, dm as *const ()),
             Site::new(0x03d1_b122, ROW, channel as *const ()),
-            Site::new(0x03c2_1908, RETAINED, retained_label as *const ()),
-            Site::new(0x02a7_ab8e, FRIEND, friend_label as *const ()),
+            Site::with(0x03c2_1908, RETAINED, retained as *const (), &[Extra::Value(Arg::R8, 0x03c2_0836), Extra::Address(Arg::R9, 0x03c2_18b2)]),
+            Site::with(0x02a7_ab8e, FRIEND, friend as *const (), &[Extra::Address(Arg::R8, 0x02a7_ab18)]),
         ],
         hook: None,
-        slots: &SLOTS,
         data: &[
             (0x1427_2d60, b"dm-name"),
             (0x1427_2df6, b"dm"),
@@ -257,7 +245,7 @@ unsafe fn arc(kind: Kind, id: u64, rc: *const u8, len: usize) {
     }
 }
 unsafe fn small(kind: Kind, id: u64, s: *const u8) {
-    if let Some(bytes) = crate::gpui_abi::read_smol_bytes(s, MAX_NAME) {
+    if let Some(bytes) = crate::gpui_abi::passed_smol_bytes(s, MAX_NAME) {
         if !bytes.is_empty() {
             if let Ok(name) = std::str::from_utf8(bytes) {
                 record(kind, id, name);
@@ -280,11 +268,11 @@ unsafe fn keyed(key: *const u8, literal: usize) -> Option<u64> {
 unsafe extern "C" fn dm(out: *mut u8, key: *const u8, name: *const u8) -> *mut u8 {
     let original: unsafe extern "C" fn(*mut u8, *const u8, *const u8) -> *mut u8 = std::mem::transmute(at(DM));
     if READY.load(Ordering::Acquire) {
-        let _ = std::panic::catch_unwind(|| {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || std::panic::catch_unwind(|| {
             if let Some(id) = keyed(key, 0x1427_2df6) {
                 small(Kind::Dm, id, name);
             }
-        });
+        }));
     }
     original(out, key, name)
 }
@@ -292,23 +280,13 @@ unsafe extern "C" fn dm(out: *mut u8, key: *const u8, name: *const u8) -> *mut u
 unsafe extern "C" fn channel(out: *mut u8, key: *const u8, rc: *const u8, len: usize) -> *mut u8 {
     let original: unsafe extern "C" fn(*mut u8, *const u8, *const u8, usize) -> *mut u8 = std::mem::transmute(at(ROW));
     if READY.load(Ordering::Acquire) {
-        let _ = std::panic::catch_unwind(|| {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || std::panic::catch_unwind(|| {
             if let Some(id) = keyed(key, 0x1463_8300) {
                 arc(Kind::Channel, id, rc, len);
             }
-        });
+        }));
     }
     original(out, key, rc, len)
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn retained_label() {
-    std::arch::naked_asm!(
-        "mov r8, [rip + {id}]", "mov r8, [rbp + r8]",
-        "mov r9, [rip + {name}]", "add r9, rbx",
-        "jmp {then}",
-        id = sym RETAINED_ID, name = sym RETAINED_NAME, then = sym retained,
-    )
 }
 
 type Builder = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
@@ -316,22 +294,17 @@ type Builder = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 unsafe extern "C" fn retained(row: *mut u8, text: *const u8, id: u64, name: *const u8) -> *mut u8 {
     let original: Builder = std::mem::transmute(at(RETAINED));
     if READY.load(Ordering::Acquire) {
-        let _ = std::panic::catch_unwind(|| small(Kind::Channel, id, name));
+        let _ = crate::cost::ui(crate::cost::Group::Views, || std::panic::catch_unwind(|| small(Kind::Channel, id, name)));
     }
     original(row, text)
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn friend_label() {
-    std::arch::naked_asm!("mov r8, [rip + {info}]", "add r8, rbp", "jmp {then}", info = sym FRIEND_INFO, then = sym friend)
 }
 
 unsafe extern "C" fn friend(row: *mut u8, app: *const u8, info: *const u8) -> *mut u8 {
     let original: Builder = std::mem::transmute(at(FRIEND));
     if READY.load(Ordering::Acquire) {
-        let _ = std::panic::catch_unwind(|| {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || std::panic::catch_unwind(|| {
             arc(Kind::User, info.add(16).cast::<u64>().read_unaligned(), info.cast::<*const u8>().read_unaligned(), info.add(8).cast::<usize>().read_unaligned());
-        });
+        }));
     }
     original(row, app)
 }

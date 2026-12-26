@@ -9,12 +9,6 @@ const ZOOM: usize = 0x0549_74f0;
 const TOGGLE: usize = 0x0548_7db6;
 const WHEEL: usize = 0x0f3e_e776;
 const MINUS: usize = 0x0f3e_ecc0;
-/// The viewer's current zoom
-static ZOOM_FIELD: AtomicUsize = AtomicUsize::new(0x55c);
-
-static SLOTS: [Slot; 1] = [
-    Slot::new(0x55c, &ZOOM_FIELD),
-];
 
 pub(super) fn group() -> Group {
     const DATA: &[Check] = &[
@@ -27,6 +21,8 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_viewer_zoom",
         active: &READY,
+        layout: Layout { moves: &[&[0x0547_0a5b, 0x0548_7dbd, 0x0549_1ebc, 0x0549_1edb, 0x0549_7698], &[0x0549_754a]], ..Default::default() },
+        uses: &[],
         sites: vec![
             Site::new(0x0546_f69d, ZOOM, click as *const ()),
             Site::new(0x0547_0365, TOGGLE, toggle as *const ()),
@@ -35,7 +31,6 @@ pub(super) fn group() -> Group {
             Site::new(0x0549_1f1d, ZOOM, keyboard as *const ()),
         ],
         hook: None,
-        slots: &SLOTS,
         data: DATA,
         evidence: &[
             (0x0546f677, &[0x4c, 0x8d, 0x45, 0xa4, 0xf3, 0x41, 0xf, 0x11, 0x70, 4, 0xf3, 0x41, 0xf, 0x11, 0x78, 8, 0x41, 0xc7, 0, 1, 0, 0, 0]),
@@ -99,7 +94,7 @@ unsafe fn zoom() -> SetZoom {
     std::mem::transmute(at(ZOOM))
 }
 unsafe fn current(viewer: *const u8) -> f32 {
-    if viewer.is_null() { 1.0 } else { viewer.add(ZOOM_FIELD.load(Ordering::Relaxed)).cast::<f32>().read_unaligned() }
+    if viewer.is_null() { 1.0 } else { viewer.add(offset(0x0547_0a5b, 0x55c) as usize).cast::<f32>().read_unaligned() }
 }
 
 unsafe extern "C" fn click(viewer: *mut u8, requested: f32, cursor: *const u8, cx: *mut u8) {

@@ -17,15 +17,16 @@ pub(crate) fn available() -> bool {
 
 pub(super) fn group() -> Group {
     let mut sites = vec![Site::new(0x015c_16ef, KEYS, sync_keys as *const ())];
-    for at in [0x015c_171b, 0x015c_267a, 0x015c_2763, 0x015c_26f5, 0x015c_2a38, 0x08a2_91a9] {
-        sites.push(Site::new(at, IDS, visible_ids as *const ()));
+    for site in [0x015c_171b, 0x015c_267a, 0x015c_2763, 0x015c_26f5, 0x015c_2a38, 0x08a2_91a9] {
+        sites.push(Site::new(site, IDS, visible_ids as *const ()));
     }
     Group {
         name: "native_dm_list",
         active: &READY,
+        layout: Layout { moves: &[&[0x015a_dc65]], ..Default::default() },
+        uses: &[],
         sites,
         hook: None,
-        slots: &[],
         data: &[],
         evidence: &[
             (0x015a_dc5e, &[0x48, 0x8b, 0x8d, 0xd8, 0x16, 0, 0, 0x48, 0x8b, 0x41, 0x58]),
@@ -154,38 +155,26 @@ unsafe extern "C" fn sync_keys(keys: *mut u8, first: *const u64, end: *const u64
     });
 }
 
-/// Phoenix's own list, whose (pointer, length) comes back in rax and rdx: its address is looked up
-/// and jumped to with this call's arguments put back
-#[unsafe(naked)]
-unsafe extern "C" fn ids() {
-    std::arch::naked_asm!(
-        "push rcx",
-        "push rdx",
-        "sub rsp, 40",
-        "call {find}",
-        "add rsp, 40",
-        "pop rdx",
-        "pop rcx",
-        "jmp rax",
-        find = sym ids_at,
-    )
-}
-unsafe extern "C" fn ids_at() -> usize {
-    at(IDS)
+/// `IDS` in the Phoenix that's running, for `visible_ids`
+static IDS_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// Before any call goes to `visible_ids`
+pub(super) fn ready_ids() {
+    IDS_AT.store(at(IDS), Ordering::Release);
 }
 
 #[unsafe(naked)]
 unsafe extern "C" fn visible_ids() {
     std::arch::naked_asm!(
         "sub rsp, 40",
-        "call {ids}",
+        "call [rip + {ids}]",
         "mov rcx, rax",
         "lea r8, [rsp + 32]",
         "call {filter}",
         "mov rdx, [rsp + 32]",
         "add rsp, 40",
         "ret",
-        ids = sym ids,
+        ids = sym IDS_AT,
         filter = sym visible,
     )
 }

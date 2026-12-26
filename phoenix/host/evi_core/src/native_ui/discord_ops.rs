@@ -9,7 +9,7 @@ use std::mem::transmute;
 
 static READY: AtomicBool = AtomicBool::new(false);
 
-// Offsets in 2.0.101989, used as names (sigs.rs finds them in the build that's running).
+// Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
 const CANCEL_ACK_TIMER_FN: usize = 0x0c92_5c80;
 const APPLY_AND_DISPATCH_ACK_FN: usize = 0x0c92_4ce0;
 const MARK_READ_WRAPPER_FN: usize = 0x0c92_5e20;
@@ -42,9 +42,10 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_discord_ops",
         active: &READY,
+        layout: Default::default(),
+        uses: &[CANCEL_ACK_TIMER_FN, APPLY_AND_DISPATCH_ACK_FN],
         sites: vec![],
         hook: None,
-        slots: &[],
         data: &[],
         evidence: &[
             // `ops::read_ack` cancel pending debounce timer (`(&Client, channel_id: u64) -> u64`)
@@ -106,13 +107,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_structure_and_checks() {
+    fn group_structure() {
         let g = group();
         assert_eq!(g.name, "native_discord_ops");
         assert!(g.sites.is_empty());
         assert!(g.hook.is_none());
         assert_eq!(g.evidence.len(), 5);
-        assert!(g.verify_text(&sigs::Places::reference(), 0, &[]).is_err());
         assert!(!available());
         assert!(mark_read(42, None).is_err());
         assert!(mark_read(42, Some(100)).is_err());

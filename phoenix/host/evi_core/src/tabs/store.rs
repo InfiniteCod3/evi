@@ -1053,7 +1053,7 @@ fn download_verified(name: &str, url: &str, sha: &str, max: u64) -> Result<Vec<u
         return Err(format!(
             "{name} doesn't match the registry (sha256 {}\u{2026}, expected {}\u{2026}). Nothing was installed.",
             &actual[..12],
-            &sha[..12.min(sha.len())]
+            sha.get(..12).unwrap_or(sha)
         ));
     }
     Ok(body)
@@ -2183,7 +2183,7 @@ impl Ui {
         // On Phoenix: where what's installed here runs
         let note = match kind {
             Kind::Plugin => "These plugins run in Phoenix. More are on the way.",
-            Kind::Theme => "Phoenix doesn\u{2019}t use CSS themes. What you install here shows in Evi on Discord\u{2019}s desktop app.",
+            Kind::Theme => "A theme\u{2019}s colours apply on Phoenix as you switch it on. Its other styles are for Discord\u{2019}s web pages, and do nothing here.",
         };
         self.icon("info", x, y + 1.0, 16.0, self.c.muted);
         let (_, nh) = self.p.text(note, x + 24.0, y, w - 24.0, &ts(14.0, 400, self.c.subtle, 18.0), true);

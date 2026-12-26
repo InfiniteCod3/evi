@@ -29,13 +29,14 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_gif_picker",
         active: &READY,
+        layout: Layout { moves: &[&[0x02f2_4bc1]], ..Default::default() },
+        uses: &[NEW, BIND, PUSH],
         sites: vec![
             Site::new(0x02f2_4bde, SELECTED, star as *const ()),
             Site::new(0x0300_f011, SEARCH, search as *const ()),
             Site::new(0x0302_9e51, RESULTS, results as *const ()),
         ],
         hook: None,
-        slots: &[],
         data: &[
             (0x1445dd31, b"gif-picker-copy-link"),
             (0x1444f986, b"Remove from Favorites"),
@@ -148,13 +149,13 @@ unsafe fn append(menu_out: *mut u8, pick: Pick) {
     std::ptr::copy_nonoverlapping(updated.as_ptr().cast::<u8>(), menu_out, MENU);
 }
 
-unsafe fn build(builder: usize, out: *mut u8, link: *const PhxString) -> *mut u8 {
+unsafe fn build(place: usize, out: *mut u8, link: *const PhxString) -> *mut u8 {
     let picks = catch_unwind(|| {
         if !available() || link.is_null() { return vec![]; }
         link_of(&*link).map(gifs::menu).unwrap_or_default()
     })
     .unwrap_or_default();
-    let original: unsafe extern "C" fn(*mut u8, *const PhxString) -> *mut u8 = std::mem::transmute(at(builder));
+    let original: unsafe extern "C" fn(*mut u8, *const PhxString) -> *mut u8 = std::mem::transmute(at(place));
     let result = original(out, link);
     let _ = catch_unwind(|| for pick in picks { append(out, pick); });
     result

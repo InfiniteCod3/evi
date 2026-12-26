@@ -16,7 +16,7 @@ use std::{
 
 static READY: AtomicBool = AtomicBool::new(false);
 
-// Offsets in 2.0.101989, used as names (sigs.rs finds them in the build that's running).
+// Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
 const COMPOSER_STRIP_ATTACH_SITE: usize = 0x05f5_411c;
 const DIV_CHILD_FN: usize = 0x0cf3_e800;
 
@@ -30,9 +30,10 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_composer_actions",
         active: &READY,
+        layout: Default::default(),
+        uses: &[],
         sites: vec![Site::new(COMPOSER_STRIP_ATTACH_SITE, DIV_CHILD_FN, detour as *const ())],
         hook: None,
-        slots: &[],
         data: &[],
         evidence: &[
             // `chat/composer.rs` calling `0x05f5_3d40` (composer button-strip builder) at `0x0618_8b2d`
@@ -53,11 +54,11 @@ type DivChildFn = unsafe extern "C" fn(*mut Div, *mut Div, *mut Div) -> *mut Div
 
 unsafe extern "C" fn detour(out: *mut Div, parent: *mut Div, button_strip: *mut Div) -> *mut Div {
     if available() && !button_strip.is_null() {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
             if let Some(icons) = services::composer_icons() {
                 append_icon_buttons(button_strip, IconMount::ComposerActions, icons);
             }
-        }));
+        })));
     }
     let orig: DivChildFn = transmute(at(DIV_CHILD_FN));
     orig(out, parent, button_strip)
@@ -68,13 +69,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_structure_and_checks() {
+    fn group_structure() {
         let g = group();
         assert_eq!(g.name, "native_composer_actions");
         assert_eq!(g.sites.len(), 1);
         assert!(g.hook.is_none());
         assert!(!g.evidence.is_empty());
-        assert!(g.verify_text(&sigs::Places::reference(), 0, &[]).is_err());
         assert!(!available());
     }
 }

@@ -265,7 +265,6 @@ fn wallpaper_pick_path(owner: isize) -> Result<Option<std::path::PathBuf>, Strin
         let _ = dialog.SetFileTypes(&spec);
         let opts = dialog.GetOptions().unwrap_or_default();
         let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
-        let _held = crate::uia::Dialog::open();
         if let Err(err) = dialog.Show(HWND(owner as *mut _)) {
             // ERROR_CANCELLED
             if err.code().0 as u32 == 0x8007_04C7 {
@@ -367,7 +366,7 @@ impl Ui {
         let label = if has { "Choose another" } else { "Choose image or video" };
         let (h, choose) = self.themes_section_head(
             "Wallpaper",
-            "An image or video behind Discord\u{2019}s panels, dimmed so text stays readable.",
+            "An image behind Discord\u{2019}s panels, dimmed so text stays readable.",
             Some(("wp-choose", label, "image", !has)),
             x,
             y,
@@ -380,9 +379,13 @@ impl Ui {
         // What Phoenix shows (backdrop.rs): an image under its panels; a video only on the desktop app
         let wp_now = Wp::from(self.data.settings.get("wallpaper"));
         let note = if wp_now.kind == Some("video") {
-            Some("Phoenix shows images. A video wallpaper shows on Discord\u{2019}s desktop app; choose an image for Phoenix.")
+            Some("Phoenix can\u{2019}t show a video wallpaper. Choose an image instead.")
         } else if wp_now.kind == Some("image") && wp_now.file.as_deref().is_some_and(|f| f.to_ascii_lowercase().ends_with(".gif")) {
             Some("GIFs show still on Phoenix.")
+        } else if wp_now.kind == Some("image") && wp_now.enabled && crate::backdrop::needs_restart() {
+            Some("Restart Discord to see your wallpaper.")
+        } else if wp_now.kind == Some("image") && wp_now.enabled && crate::glass::failed() {
+            Some("Your version of Discord can\u{2019}t show a wallpaper yet. An Evi update will bring it back.")
         } else {
             None
         };
@@ -626,7 +629,7 @@ impl Ui {
             self.themes_status(Tone::Danger, &e, tx, cy, cw);
             cy += 16.0;
         } else if video {
-            self.themes_status(Tone::Info, "Its preview shows in Discord\u{2019}s desktop app", tx, cy, cw);
+            self.themes_status(Tone::Info, "Videos don\u{2019}t show on Phoenix", tx, cy, cw);
             cy += 16.0;
         }
         cy += 2.0;
@@ -669,11 +672,13 @@ impl Ui {
     }
 
     /// The second Section: the switches and sliders, and More options
+    /// (settings.json also has the desktop app's options for the login screen and behind settings. Phoenix has
+    /// neither, so they're kept as they are and not shown)
     fn wallpaper_settings(&mut self, wp: &Wp, x: f32, mut y: f32, w: f32) -> f32 {
         let (h, c) = self.themes_switch_row(
             "wp-show",
             "Show wallpaper",
-            "Discord\u{2019}s main window turns see-through so it shows behind it. Settings and popouts stay solid unless you turn them on below.",
+            "Discord\u{2019}s main window turns see-through so it shows behind it. Settings stays solid, and so do popouts unless you turn them on below.",
             wp.enabled,
             x,
             y,
@@ -719,19 +724,6 @@ impl Ui {
                 w.panels[2] = (v / 2.0).round();
                 w.panels[3] = (v + 25.0).min(100.0);
             });
-        }
-        y += h + 20.0;
-        let (h, c) = self.themes_switch_row(
-            "wp-login",
-            "Show your wallpaper on the login screen",
-            "You see it when you\u{2019}re logged out or switching accounts.",
-            wp.login_show,
-            x,
-            y,
-            w,
-        );
-        if c {
-            self.wallpaper_change(|v| v.login_show = !wp.login_show);
         }
         y += h + 20.0;
         if wp.kind == Some("video") {
@@ -811,11 +803,6 @@ impl Ui {
             self.wallpaper_change(|w| w.neutral = i == 1);
         }
         y += 40.0 + 8.0;
-        let (h, c) = self.themes_switch_row("wp-settings", "Show behind Discord\u{2019}s settings", "User Settings and Server Settings turn see-through too.", wp.behind_settings, x, y, w);
-        if c {
-            self.wallpaper_change(|v| v.behind_settings = !wp.behind_settings);
-        }
-        y += h + 8.0;
         let (h, c) = self.themes_switch_row("wp-popouts", "Show behind popouts and menus", "Profiles, menus, dialogs and the soundboard turn see-through too.", wp.behind_popouts, x, y, w);
         if c {
             self.wallpaper_change(|v| v.behind_popouts = !wp.behind_popouts);
@@ -826,25 +813,6 @@ impl Ui {
             let (h, v) = self.wallpaper_range(&r, x, y, w);
             if let Some(v) = v {
                 self.wallpaper_change(|w| w.panels[4] = v);
-            }
-            y += h + 8.0;
-        }
-        if wp.login_show {
-            let r = Range { id: "wp-login-box", label: "Login box opacity", description: "", value: wp.login_box, min: 0.0, max: 100.0, step: 5.0, unit: "%", markers: quarters(0.0, 100.0) };
-            let (h, v) = self.wallpaper_range(&r, x, y, w);
-            if let Some(v) = v {
-                self.wallpaper_change(|w| w.login_box = v);
-            }
-            y += h + 8.0;
-            let r = Range { id: "wp-login-blur", label: "Login box blur", description: "", value: wp.login_blur, min: 0.0, max: 20.0, step: 1.0, unit: "px", markers: quarters(0.0, 20.0) };
-            let (h, v) = self.wallpaper_range(&r, x, y, w);
-            if let Some(v) = v {
-                self.wallpaper_change(|w| w.login_blur = v);
-            }
-            y += h + 8.0;
-            let (h, c) = self.themes_switch_row("wp-login-art", "Hide Discord\u{2019}s artwork", "Removes the illustrations Discord draws behind the login box.", wp.login_hide_art, x, y, w);
-            if c {
-                self.wallpaper_change(|v| v.login_hide_art = !wp.login_hide_art);
             }
             y += h + 8.0;
         }

@@ -80,6 +80,9 @@ pub(crate) struct Dl {
 impl Dl {
     pub(crate) fn new(t: &Tokens) -> Dl {
         let hex = |name: &str, fallback: &str| t.maybe(name).unwrap_or_else(|| Colour::hex(fallback));
+        // Phoenix's own page is under Evi's, and Evi's page under its menus: a theme or a wallpaper that
+        // makes these see-through mustn't show it
+        let solid = |c: Colour| Colour([c.0[0], c.0[1], c.0[2], 1.0]);
         Dl {
             strong: t.get("text-strong"),
             default: t.get("text-default"),
@@ -91,7 +94,7 @@ impl Dl {
             interactive: t.get("interactive-text-default"),
             interactive_hover: t.get("interactive-text-hover"),
             interactive_active: t.get("interactive-text-active"),
-            pane: t.get("background-base-low"),
+            pane: solid(t.get("background-base-low")),
             sidebar: t.get("background-base-lowest"),
             group: t.get("background-mod-subtle"),
             emphasis: t.get("background-mod-normal"),
@@ -105,7 +108,7 @@ impl Dl {
             brand: hex("brand-500", "#5865f2"),
             focus: t.get("border-focus"),
             danger: hex("status-danger", "#da373c"),
-            popout: t.maybe("background-surface-higher").unwrap_or_else(|| t.get("background-surface-high")),
+            popout: solid(t.maybe("background-surface-higher").unwrap_or_else(|| t.get("background-surface-high"))),
             popout_border: t.get("border-subtle"),
             thumb: hex("scrollbar-thin-thumb", "#595a63"),
             on_accent: hex("text-on-accent", "#ffffff"),
@@ -140,7 +143,7 @@ pub(crate) const PAGES: [(&str, &[Tab]); 5] = [
     ("general", &[("updates", "Updates", "download"), ("account", "Account", "people"), ("backup", "Backup", "folder")]),
     (
         "advanced",
-        &[("patches", "Patches", "wrench"), ("performance", "Performance", "clock"), ("patchhelper", "Patch Helper", "beaker"), ("devtools", "DevTools", "terminal")],
+        &[("patches", "Patches", "wrench"), ("performance", "Performance", "clock"), ("devtools", "DevTools", "terminal")],
     ),
     // Evi's Developers page (src/renderer/ui/developers): evi.rest's admins only. Plugins is about
     // their Phoenix parts (tabs/developer.rs dev_plugins)
@@ -182,9 +185,17 @@ pub(crate) struct Menu {
 
 pub struct Ui {
     pub(crate) p: Painter,
+    /// The page goes here, its corner in this corner; what's over it (dialogs, pop-ups) stays on the layer
+    pub(crate) canvas: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
     pub(crate) c: Dl,
     pub(crate) data: Data,
     pub(crate) tab: HashMap<&'static str, usize>,
+    /// ... and what's over the page here, the whole window's size, when `over_apart` says it has a
+    /// picture of its own. (One that's only just opened waits a frame for this)
+    pub(crate) over: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
+    pub(crate) over_apart: bool,
+    /// Evi's files being read again, for a page just opened
+    reading: Option<data::Reading>,
     /// (current, target) scroll offset per page tab
     pub(crate) scroll: HashMap<String, (f32, f32)>,
     pub(crate) content_h: f32,
@@ -193,7 +204,6 @@ pub struct Ui {
     pub(crate) hand: bool,
     pub(crate) focus: Option<String>,
     pub(crate) text: HashMap<String, String>,
-    command_hints: Option<extensions::Hints>,
     mark_hover: people::Hover,
     mark_bitmaps: people::Bitmaps,
     image_clock: extensions::ImageClock,
@@ -249,6 +259,10 @@ impl Ui {
     pub(crate) fn with_data(p: Painter, tokens: Tokens, data: Data) -> Ui {
         Ui {
             p,
+            canvas: None,
+            over: None,
+            over_apart: false,
+            reading: None,
             c: Dl::new(&tokens),
             data,
             tab: HashMap::new(),
@@ -259,7 +273,6 @@ impl Ui {
             hand: false,
             focus: None,
             text: HashMap::new(),
-            command_hints: None,
             mark_hover: None,
             mark_bitmaps: people::Bitmaps::default(),
             image_clock: extensions::ImageClock::default(),
@@ -290,6 +303,11 @@ impl Ui {
             dialog_open: false,
             notices: Default::default(),
         }
+    }
+
+    /// Phoenix's theme or colours changed
+    pub(crate) fn set_tokens(&mut self, tokens: &Tokens) {
+        self.c = Dl::new(tokens);
     }
 
     /// For previews: opens `page` on its `tab`, and never writes Evi's settings
@@ -347,10 +365,15 @@ impl Ui {
         self.animating = false;
         self.hand = false;
         self.clicked_any = false;
+        if self.reading.as_mut().is_some_and(|r| r.done(&mut self.data)) {
+            self.reading = None;
+        }
         if let Some(page) = page.filter(|page| *page != self.page) {
             if !self.page.is_empty() {
-                // A page opened fresh shows what's on disk now (Evi on Discord may have changed it)
-                self.data = Data::load();
+                // A page opens with what Evi has, and shows what's on disk a moment later (Evi on
+                // Discord may have changed it)
+                self.data.error = None;
+                self.reading.get_or_insert_with(|| data::Reading::start(&self.data));
             }
             self.page = page;
             self.focus = None;
@@ -388,7 +411,11 @@ impl Ui {
         }
         self.typing_input(input);
         if let Some(page) = page {
+            let turned = self.canvas.as_ref().map(|c| self.p.turn_to(c, pane.x, pane.y));
             self.draw_page(page, pane, input);
+            if let Some(t) = turned {
+                self.p.turn_back(t);
+            }
         }
         self.finish_frame(window, dialog_mouse);
     }
@@ -433,13 +460,19 @@ impl Ui {
     }
 
     fn finish_frame(&mut self, window: Rect, dialog_mouse: Option<(f32, f32)>) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() && self.over_apart && self.over.is_none() {
+            self.animating = true;
+        } else if self.dialog.is_some() {
+            let turned = self.over.as_ref().filter(|_| self.over_apart).map(|c| self.p.turn_to(c, 0.0, 0.0));
             self.mouse = dialog_mouse;
             self.draw_dialog(window);
             if let Some((rect, tip)) = self.mark_hover.take().filter(|_| self.menu.is_none()) {
                 self.mark_tooltip(window, rect, &tip);
             }
             self.draw_menu();
+            if let Some(t) = turned {
+                self.p.turn_back(t);
+            }
         }
 
         // A press anywhere but the focused field leaves it (a button's click included)
@@ -610,12 +643,6 @@ impl Ui {
     }
 
     /// A search field (dl-search-fallback): 40 tall, the magnifier inside on the left
-    /// Placeholder for a tab not drawn yet
-    pub(crate) fn coming_soon(&mut self, what: &str, x: f32, y: f32, w: f32) -> f32 {
-        let (h, _) = self.empty_state("info", &format!("{what} is coming to Evi for Phoenix"), "Until it arrives, it's in Evi on Discord's desktop app.", None, x, y, w);
-        y + h
-    }
-
     pub(crate) fn search(&mut self, id: &str, placeholder: &str, r: Rect) {
         self.field(id, placeholder, r, Some("search"));
     }
@@ -971,14 +998,13 @@ impl Ui {
             ("developers", "people") => self.dev_people(x, top, w),
             ("advanced", "patches") => self.tab_patches(x, top, w),
             ("advanced", "performance") => self.tab_performance(x, top, w),
-            ("advanced", "patchhelper") => self.tab_patch_helper(x, top, w),
             ("advanced", "devtools") => self.tab_devtools(x, top, w),
             (_, tab) => {
                 let (_, label, icon) = tabs.iter().find(|t| t.0 == tab).copied().unwrap_or(("", "This tab", "info"));
                 let (h, _) = self.empty_state(
                     icon,
                     &format!("{label} is coming to Evi for Phoenix"),
-                    "Evi is moving its pages into Phoenix one at a time. Until this one arrives, it's in Evi on Discord's desktop app.",
+                    "It isn't in this version of Evi yet.",
                     None,
                     x,
                     top,
@@ -1236,8 +1262,10 @@ impl Ui {
         y += 38.0 + 8.0;
 
         // Description, two lines at most
+        let crashed = on && pull.is_none() && crate::plugins::crashed(&pl.id);
         match &pull {
             Some(p) => self.p.text_lines(&p.reason, ix, y, iw, &ts(14.0, 400, self.c.critical, 18.0), 2),
+            None if crashed => self.p.text_lines("Stopped after a crash. Discord and your other plugins keep working.", ix, y, iw, &ts(14.0, 400, self.c.subtle, 18.0), 2),
             None => self.p.text_lines(&pl.description, ix, y, iw, &ts(14.0, 400, self.c.subtle, 18.0), 2),
         };
         y += 36.0 + 8.0;
@@ -1245,6 +1273,9 @@ impl Ui {
         // Foot: actions at the right end
         self.p.fill(Rect::new(ix, y, iw, 1.0), 0.0, self.c.divider);
         y += 1.0 + 8.0;
+        if crashed && self.button(&format!("pl:{}:restart", pl.id), "Restart", None, ix, y - 1.0, false, false) {
+            crate::plugins::restart(&pl.id);
+        }
         let mut bx = ix + iw - 32.0;
         if self.icon_button(&format!("pl:{}:rm", pl.id), "trash", bx, y) {
             self.open_dialog(Dialog::Remove(pl.id.clone()));
@@ -1346,7 +1377,6 @@ impl Ui {
         if matches!(self.dialog, Some(Dialog::Plugin)) {
             dialogs::close_from_ui();
         }
-        self.command_hints = None;
         self.dialog_open = false;
         self.focus = None;
         self.menu = None;
@@ -1354,7 +1384,6 @@ impl Ui {
         self.mark_bitmaps.sweep();
         self.anim
             .retain(|k, _| k != "dialog:scroll" && k != "menu:scroll" && !k.starts_with("review:") && !k.starts_with("close-image:"));
-        self.text.retain(|k, _| !k.starts_with("out:cmd:"));
     }
 
     pub fn modal(&self) -> bool {
@@ -1405,7 +1434,7 @@ impl Ui {
                     }
                 }
                 if p.has_settings && crate::plugins::ui(&p.id).is_empty() {
-                    body.push(("Its settings open in Evi on Discord's desktop app for now.".into(), ts(14.0, 400, self.c.subtle, 18.0), 0.0));
+                    body.push(("Its settings aren't on Phoenix yet.".into(), ts(14.0, 400, self.c.subtle, 18.0), 0.0));
                 }
                 (p.name.clone(), body, None)
             }
@@ -1415,7 +1444,7 @@ impl Ui {
                 (
                     format!("Remove {name}?"),
                     vec![(
-                        "Its folder is deleted from your plugins folder, for Evi on Discord's desktop app too. You can install it again from the store.".into(),
+                        "Its folder is deleted from your plugins folder. You can install it again from the store.".into(),
                         ts(16.0, 400, self.c.default, 20.0),
                         0.0,
                     )],
@@ -1513,7 +1542,7 @@ impl Ui {
                     dialogs::settings_stack(id, *key, *scope, *node)
                         .map_or(0.0, |stack| self.node_height(&stack, inner))
                 }
-                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } | UiItem::Command(_) => self.extension_height(it, inner),
+                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => self.extension_height(it, inner),
                 UiItem::Switch { label, description, .. } => self.switch_row_h(label, description, inner),
                 UiItem::Number { label, description, .. } | UiItem::Row { title: label, text: description, .. } => {
                     let lh = self.p.layout(label, &label_s, tw, true).2.max(20.0);
@@ -1592,7 +1621,7 @@ impl Ui {
                         self.mouse = saved_mouse;
                     }
                 }
-                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } | UiItem::Command(_) => {
+                UiItem::Viewer(_) | UiItem::Review(_) | UiItem::Field(_) | UiItem::Widget { .. } => {
                     changed |= self.extension_item(id, it, Rect::new(x + 16.0, by, inner, *ih));
                 }
                 UiItem::Switch { key, label, description, default } => {

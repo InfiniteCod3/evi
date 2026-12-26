@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows::core::{w, Interface, HSTRING};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -91,7 +92,31 @@ impl Tokens {
     }
 }
 
-/// Phoenix's appearance as it synced it: the theme its dark mode uses, and its zoom.
+/// The theme Phoenix draws its settings in (frame.rs saw it): its place in `mana::THEME_IDS`, plus 1
+static DRAWN: AtomicUsize = AtomicUsize::new(0);
+/// The colours of Evi's pages are to be read again
+static STALE: AtomicBool = AtomicBool::new(false);
+
+/// Phoenix draws its settings in this theme (its place in `mana::THEME_IDS`)
+pub fn theme_drawn(theme: usize) {
+    if DRAWN.swap(theme + 1, Ordering::AcqRel) != theme + 1 {
+        recolour();
+    }
+}
+pub fn drawn_theme() -> Option<usize> {
+    DRAWN.load(Ordering::Acquire).checked_sub(1)
+}
+/// Phoenix's theme or its colours changed: Evi's pages take them with their next frame
+pub fn recolour() {
+    STALE.store(true, Ordering::Release);
+    crate::render::wake();
+}
+pub fn stale() -> bool {
+    STALE.swap(false, Ordering::AcqRel)
+}
+
+/// Phoenix's appearance: its theme, as it draws it (`theme_drawn`) or, until settings was open once,
+/// as it synced it for its dark mode (which isn't always the one it shows), and its zoom.
 pub fn appearance() -> (String, f32) {
     // Phoenix's settings are in its data folder (`Discord-PhoenixData` for %LOCALAPPDATA%\Discord),
     // as Message Logger's cache is; older builds kept them in `Discord\phoenix`. Without them Evi
@@ -108,8 +133,8 @@ pub fn appearance() -> (String, f32) {
         .and_then(|s| s.find("\"dark\":\"").map(|i| &s[i + 8..]))
         .and_then(|s| s.split('"').next())
         .filter(|t| mana::THEME_IDS.contains(t))
-        .unwrap_or("dark")
-        .to_string();
+        .unwrap_or("dark");
+    let theme = drawn_theme().map_or(theme, |t| mana::THEME_IDS[t]).to_string();
     let zoom = after("appearance.zoom\":")
         .map(|s| s.trim_start_matches([' ', '"']))
         .and_then(|s| s.split(|c: char| !c.is_ascii_digit() && c != '.').next())
@@ -132,6 +157,10 @@ pub fn tokens(img: &Image, theme: &str) -> Tokens {
                 out.insert(k.clone(), Colour::hex(v));
             }
         }
+    }
+    // Evi's pages stay solid over a wallpaper, like settings around them
+    for (k, v) in crate::colours::solid(theme) {
+        out.insert(k, Colour::hex(&format!("{v:08x}")));
     }
     Tokens(out)
 }
@@ -177,6 +206,12 @@ pub struct Painter {
     /// A transform under everything drawn (the whole page following Phoenix's settings animation);
     /// widgets set theirs through `set_transform`, which keeps it
     pub base: std::cell::Cell<windows::Foundation::Numerics::Matrix3x2>,
+}
+
+/// Where a painter drew before `turn_to`
+pub struct Turned {
+    target: Option<ID2D1Image>,
+    base: windows::Foundation::Numerics::Matrix3x2,
 }
 
 impl Painter {
@@ -440,6 +475,38 @@ impl Painter {
         unsafe { self.ctx.SetTransform(&(*m * self.base.get())) }
     }
 
+    /// A bitmap of `texture` to draw onto
+    pub unsafe fn bitmap_of(&self, texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, dpi: f32) -> windows::core::Result<ID2D1Bitmap1> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        self.ctx.CreateBitmapFromDxgiSurface(&windows::core::Interface::cast::<IDXGISurface>(texture)?, Some(&props))
+    }
+
+    /// Between `begin` and `end`: drawing goes onto `bitmap`, with (x, y) at its corner, until `turn_back`
+    pub fn turn_to(&self, bitmap: &ID2D1Bitmap1, x: f32, y: f32) -> Turned {
+        use windows::Foundation::Numerics::Matrix3x2;
+        let base = self.base.replace(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: -x, M32: -y });
+        let target = unsafe {
+            let target = self.ctx.GetTarget().ok();
+            self.ctx.SetTarget(bitmap);
+            self.ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target
+        };
+        self.set_transform(&Matrix3x2::identity());
+        Turned { target, base }
+    }
+
+    pub fn turn_back(&self, was: Turned) {
+        unsafe { self.ctx.SetTarget(was.target.as_ref()) };
+        self.base.set(was.base);
+        self.set_transform(&windows::Foundation::Numerics::Matrix3x2::identity());
+    }
+
     pub unsafe fn end(&self) -> windows::core::Result<()> {
         let r = self.ctx.EndDraw(None, None);
         self.ctx.SetTarget(None);
@@ -523,6 +590,14 @@ mod tests {
                     let _ = p.end();
                 }
             });
+            // Also when a check below fails, or the scope would wait for the other thread forever
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _stop = Stop(&stop);
             let mut wrong = 0;
             for _ in 0..frames {
                 page(&p, &tex);
@@ -531,12 +606,21 @@ mod tests {
                 let off = pixels(dev, &tex).chunks(4).zip(right.chunks(4)).filter(|(a, b)| a != b).count();
                 wrong += (off > 16) as usize;
             }
-            stop.store(true, Ordering::Relaxed);
             wrong
         })
     }
     struct SendDevice(ID3D11Device);
     unsafe impl Send for SendDevice {}
+
+    /// On one shared device this lost the device itself (DXGI_ERROR_DEVICE_REMOVED)
+    #[test]
+    fn evis_page_and_menus_are_never_see_through() {
+        let glass = Colour([0.1, 0.2, 0.3, 0.4]);
+        let of = |names: &[&str]| crate::ui::Dl::new(&Tokens(names.iter().map(|n| (n.to_string(), glass)).collect()));
+        let c = of(&["background-base-low", "background-surface-higher"]);
+        assert_eq!([c.pane, c.popout].map(|c| c.0), [[0.1, 0.2, 0.3, 1.0]; 2]);
+        assert_eq!(of(&["background-surface-high"]).popout.0, [0.1, 0.2, 0.3, 1.0]);
+    }
 
     #[test]
     fn the_wallpaper_never_spoils_a_page() {
@@ -544,17 +628,6 @@ mod tests {
             let (page, _) = crate::comp::new_device().unwrap();
             let (back, _) = crate::comp::new_device().unwrap();
             assert_eq!(wrong_frames(&page, back, 300), 0);
-        }
-    }
-
-    #[test]
-    #[ignore = "shows why: two threads drawing on one device spoil each other's shapes"]
-    fn one_device_for_two_threads() {
-        unsafe {
-            let (dev, _) = crate::comp::new_device().unwrap();
-            let wrong = wrong_frames(&dev, dev.clone(), 300);
-            println!("{wrong} of 300 frames came out wrong");
-            assert!(wrong > 0);
         }
     }
 }

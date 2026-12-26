@@ -1,10 +1,19 @@
-//! Evi's parts inside Phoenix's own UI (Windows x64). Each integration names its places by their
-//! offsets in one build; `sigs` finds them in whichever build runs. A group checks its entire set
-//! before redirecting any call onto a single `PAGE_EXECUTE_READ` page, and stays off if one fails.
+//! Hooks written against Phoenix 2.0.101989 (stable, Windows x64), for any Phoenix: each names places
+//! in that build, places/ finds them in the one that's running, and what Evi's adapters read from
+//! Phoenix's functions (`Extra`, `offset`) is read from the code found there. Each integration owns
+//! its own call sites and checks the entire set before redirecting any of them onto a single
+//! `PAGE_EXECUTE_READ` page: one that Discord rewrote is off, the others work.
 use crate::{scan::Image, tint};
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    OnceLock,
+use crate::places::{code::{self, Memory}, known};
+use evi_plugin::extensions::{Call, Look, Resource};
+use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, Register};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
 };
 use windows::Win32::System::{
     Diagnostics::Debug::FlushInstructionCache,
@@ -12,10 +21,10 @@ use windows::Win32::System::{
     Threading::GetCurrentProcess,
 };
 
+pub(crate) mod blur;
 pub(crate) mod channels;
 pub(crate) mod composer_actions;
 pub(crate) mod custom_status;
-pub(crate) mod presence;
 pub(crate) mod discord_ops;
 pub(crate) mod fonts;
 pub(crate) mod gifs;
@@ -27,75 +36,326 @@ pub(crate) mod menu;
 pub(crate) mod messages_http;
 pub(crate) mod navigation;
 pub(crate) mod notifications;
+pub(crate) mod presence;
 pub(crate) mod quests;
 pub(crate) mod sidebar;
-pub(crate) mod sigs;
 pub(crate) mod spotify;
 pub(crate) mod targets;
+pub(crate) mod typing;
 pub(crate) mod viewer;
-pub(crate) mod voice;
 
-pub(crate) use sigs::{at, Slot};
+/// The Phoenix the hooks were written against, 2.0.101989: every place in them is where it is there.
+/// In any other build they're where places/ found them.
+pub(crate) const BUILD: u64 = 0x12b9_0a00_ca39_6af2;
 
-static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Where things are in the Phoenix that's running
+struct Here {
+    base: usize,
+    /// (place in BUILD, place here), sorted; empty when BUILD is what's running
+    places: Vec<(u32, u32)>,
+    /// (instruction in BUILD, the offset it uses here), sorted
+    offsets: Vec<(u32, i32)>,
+    /// (instruction in BUILD, the constant it uses here), sorted: the groups' `values`
+    values: Vec<(u32, u64)>,
+}
+static HERE: OnceLock<Here> = OnceLock::new();
 
-pub(crate) fn base() -> usize {
-    BASE.load(Ordering::Acquire)
+/// The address here of a place in BUILD. Only for places its group lists (`uses`, sites), which are
+/// known to be found before any of the group's hooks run.
+pub(crate) fn at(was: usize) -> usize {
+    let Some(h) = HERE.get() else { return was };
+    if h.places.is_empty() {
+        return h.base + was;
+    }
+    h.places.binary_search_by_key(&(was as u32), |p| p.0).map_or(0, |i| h.base + h.places[i].1 as usize)
+}
+
+/// The offset (of a field, or in a function's frame) that the instruction at `place` uses here; it
+/// used `was` in BUILD. The place has to be in its group's evidence.
+pub(crate) fn offset(place: usize, was: i32) -> i32 {
+    HERE.get().and_then(|h| Some(h.offsets[h.offsets.binary_search_by_key(&(place as u32), |p| p.0).ok()?].1)).unwrap_or(was)
+}
+
+/// Where a field is that Phoenix adds to an address by itself (`mov ecx, 0x7e0; add rcx, [client]`):
+/// the constant of the instruction at `place`, which was `was` in BUILD. The place has to be in its
+/// group's `values`.
+pub(crate) fn value(place: usize, was: usize) -> usize {
+    HERE.get().and_then(|h| Some(h.values[h.values.binary_search_by_key(&(place as u32), |p| p.0).ok()?].1 as usize)).unwrap_or(was)
 }
 
 pub(crate) type Check = (usize, &'static [u8]);
+
+/// An argument an adapter gets on top of the call's own, from what Phoenix's function keeps where
+/// `.1` (an instruction before the call, in the group's evidence) says
+#[derive(Clone, Copy)]
+pub(crate) enum Extra {
+    /// The value in the memory it names
+    Value(Arg, usize),
+    /// The address of the memory it names
+    Address(Arg, usize),
+    /// The register it writes
+    Register(Arg, usize),
+}
+/// The third and fourth arguments
+#[derive(Clone, Copy)]
+pub(crate) enum Arg {
+    R8 = 0,
+    R9 = 1,
+}
 
 pub(crate) struct Site {
     pub(crate) at: usize,
     pub(crate) target: usize,
     pub(crate) adapter: *const (),
+    pub(crate) extra: &'static [Extra],
+    /// Its group works without it
+    pub(crate) optional: bool,
 }
 impl Site {
     pub(crate) const fn new(at: usize, target: usize, adapter: *const ()) -> Self {
-        Self { at, target, adapter }
+        Self { at, target, adapter, extra: &[], optional: false }
     }
+    pub(crate) const fn with(at: usize, target: usize, adapter: *const (), extra: &'static [Extra]) -> Self {
+        Self { at, target, adapter, extra, optional: false }
+    }
+    pub(crate) const fn optional(at: usize, target: usize, adapter: *const ()) -> Self {
+        Self { at, target, adapter, extra: &[], optional: true }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Layout {
+    /// Instructions in the evidence whose field may be elsewhere, as Evi reads where (`offset`) or
+    /// only Phoenix uses it. Those in one list have to have moved by the same.
+    pub(crate) moves: &'static [&'static [usize]],
+    /// Instructions in the evidence whose constant is where a field is, which may be elsewhere (`value`)
+    pub(crate) values: &'static [usize],
+    /// Pairs whose offsets have to stay as far apart as they were
+    pub(crate) apart: &'static [(usize, usize)],
+    /// (table, offset in it, what's there)
+    pub(crate) cells: &'static [(usize, usize, u64)],
+    /// (call, place): the place is wherever that call leads (`settle`), also when the finder isn't
+    /// sure of it. The call has to be in the group's evidence.
+    pub(crate) leads: &'static [(usize, usize)],
 }
 
 pub(crate) struct Group {
     pub(crate) name: &'static str,
     pub(crate) active: &'static AtomicBool,
+    /// Code the hooks rely on being as it was (places/code.rs `alike`)
     pub(crate) evidence: &'static [Check],
     pub(crate) data: &'static [Check],
-    pub(crate) slots: &'static [Slot],
+    /// Functions and data Evi uses itself (`at`)
+    pub(crate) uses: &'static [usize],
+    pub(crate) layout: Layout,
     pub(crate) sites: Vec<Site>,
     /// Deferred detour installer run on the worker thread before plugins load.
     pub(crate) hook: Option<unsafe fn(&Image) -> Result<(), String>>,
 }
 
+/// A Phoenix to check the groups in: the running one, or a file
+pub(crate) struct Seen<'a> {
+    /// Its bytes at a place in it
+    pub(crate) bytes: &'a dyn Fn(usize, usize) -> Option<&'a [u8]>,
+    /// Where a place in BUILD is in it, and whether that's sure enough to call it
+    pub(crate) find: &'a dyn Fn(u32) -> Option<(u32, bool)>,
+}
+
+impl Seen<'_> {
+    fn instruction(&self, was: u32) -> Option<Instruction> {
+        let now = (self.find)(was)?.0;
+        self.read(now)
+    }
+    fn read(&self, now: u32) -> Option<Instruction> {
+        let bytes = (1..=15).rev().find_map(|n| (self.bytes)(now as usize, n))?;
+        code::instructions(now, bytes).into_iter().next()
+    }
+}
+
+fn displacement(i: &Instruction) -> Option<i64> {
+    match code::memory(i) {
+        Memory::Stack(_, d) | Memory::Field(d) => Some(d),
+        _ => None,
+    }
+}
+
 impl Group {
-    /// Checks the code this group relies on, and reads the offsets it uses out of it
-    pub(crate) fn verify_text(&self, places: &sigs::Places, start: usize, text: &[u8]) -> Result<Vec<(&'static AtomicUsize, usize)>, String> {
-        let mut check = sigs::Checker::new(places, start, text, self.slots);
-        check.group(self.name)?;
-        for &(name, bytes) in self.evidence {
-            check.evidence(name, bytes)?;
-        }
-        for site in &self.sites {
-            check.call(site.at, site.target)?;
-        }
-        check.slots()
+    fn instructions(&self) -> impl Iterator<Item = Instruction> + '_ {
+        self.evidence.iter().flat_map(|&(at, bytes)| code::instructions(at as u32, bytes))
     }
 
-    unsafe fn verify_image(&self, places: &sigs::Places, img: &Image, text: &[u8]) -> Result<Vec<(&'static AtomicUsize, usize)>, String> {
-        let slots = self.verify_text(places, img.text.0 - img.base, text)?;
-        for &(name, expected) in self.data {
-            let address = img.base + places.get(name).ok_or_else(|| format!("{name:#x} isn't in this build"))?;
-            if img.rdata_left(address) < expected.len()
-                || std::slice::from_raw_parts(address as *const u8, expected.len()) != expected
-            {
-                return Err(format!("read-only data {name:#x} differs"));
+    fn places(&self) -> Vec<usize> {
+        let sites = self.sites.iter().flat_map(|s| [s.at, s.target]);
+        let cells = self.layout.cells.iter().map(|c| c.0).chain(self.layout.leads.iter().map(|l| l.1));
+        self.instructions().map(|i| i.ip() as usize).chain(self.data.iter().map(|c| c.0)).chain(self.uses.iter().copied()).chain(cells).chain(sites).collect()
+    }
+
+    /// What isn't as the hooks need it. Nothing: they work in that Phoenix.
+    pub(crate) fn differences(&self, see: &Seen) -> Vec<String> {
+        let mut bad = Vec::new();
+        let may_move = |at: u64| self.layout.moves.iter().any(|m| m.iter().any(|&p| p as u64 == at));
+        let a_value = |at: u64| self.layout.values.iter().any(|&p| p as u64 == at);
+        let mut moved: HashMap<u32, i64> = HashMap::new();
+        // A place in a function's frame can be elsewhere, but it's one place for all who use it
+        let mut frame: HashMap<(usize, i64), (i64, u64)> = HashMap::new();
+        for (block, &(at, bytes)) in self.evidence.iter().enumerate() {
+            for was in code::instructions(at as u32, bytes) {
+                let Some(now) = see.instruction(was.ip() as u32) else {
+                    bad.push(format!("+{:#x} {:?} isn't there", was.ip(), was.mnemonic()));
+                    continue;
+                };
+                let ok = if a_value(was.ip()) {
+                    // A field of one of Phoenix's biggest structures, aligned as a pointer is
+                    code::alike_but_for_the_constant(&was, &now) && code::constant(&now).is_some_and(|c| (8..0x10000).contains(&c) && c % 8 == 0)
+                } else if may_move(was.ip()) { code::alike_but_moved(&was, &now) } else { code::alike(&was, &now) };
+                if !ok {
+                    bad.push(format!("+{:#x} {:?} {:x?} is {:?} {:x?} at +{:#x}", was.ip(), was.mnemonic(), code::memory(&was), now.mnemonic(), code::memory(&now), now.ip()));
+                }
+                if let (Some(a), Some(b)) = (displacement(&was), displacement(&now)) {
+                    moved.insert(was.ip() as u32, b - a);
+                    if let (Memory::Stack(Register::RBP, a), Memory::Stack(Register::RBP, b)) = (code::memory(&was), code::memory(&now)) {
+                        let (first, by) = *frame.entry((block, a)).or_insert((b, was.ip()));
+                        if first != b {
+                            bad.push(format!("+{:#x} and +{by:#x} no longer use the same place in the frame", was.ip()));
+                        }
+                    }
+                }
+            }
+        }
+        for together in self.layout.moves {
+            if together.iter().any(|&p| moved.get(&(p as u32)) != moved.get(&(together[0] as u32))) {
+                bad.push(format!("the fields at +{:x?} moved apart", together));
+            }
+        }
+        for &(a, b) in self.layout.apart {
+            let (x, y) = (moved.get(&(a as u32)), moved.get(&(b as u32)));
+            if x.is_none() || x != y {
+                bad.push(format!("+{a:#x} and +{b:#x} moved apart"));
+            }
+        }
+        for &(at, bytes) in self.data {
+            if (see.find)(at as u32).and_then(|f| (see.bytes)(f.0 as usize, bytes.len())) != Some(bytes) {
+                bad.push(format!("the data at +{at:#x} differs"));
+            }
+        }
+        for &(table, plus, value) in self.layout.cells {
+            if (see.find)(table as u32).and_then(|f| (see.bytes)(f.0 as usize + plus, 8)) != Some(&value.to_le_bytes()[..]) {
+                bad.push(format!("the table at +{table:#x} differs at {plus:#x}"));
+            }
+        }
+        for s in &self.sites {
+            if let Err(e) = s.calls(see).and_then(|_| s.stub(see, 0).map(|_| ())) {
+                if !s.optional {
+                    bad.push(e);
+                }
+            }
+        }
+        for &u in self.uses {
+            match (see.find)(u as u32) {
+                None => bad.push(format!("+{u:#x} isn't there")),
+                Some((now, false)) => bad.push(format!("+{u:#x} may not be +{now:#x}")),
+                _ => {}
             }
         }
         if self.sites.is_empty() && self.evidence.is_empty() && self.hook.is_none() {
-            return Err("empty integration group".into());
+            bad.push("empty integration group".into());
         }
-        Ok(slots)
+        bad
     }
+}
+
+/// Room for one adapter's stub
+const STUB: usize = 32;
+
+impl Site {
+    /// Where its call is, once that calls the function Evi's adapter stands in for
+    fn calls(&self, see: &Seen) -> Result<u32, String> {
+        let (at, _) = (see.find)(self.at as u32).ok_or_else(|| format!("the call at +{:#x} isn't there", self.at))?;
+        let (target, sure) = (see.find)(self.target as u32).ok_or_else(|| format!("+{:#x} isn't there", self.target))?;
+        if !sure {
+            return Err(format!("+{:#x} may not be +{target:#x}", self.target));
+        }
+        let call = see.read(at).filter(|i| i.code() == Code::Call_rel32_64).ok_or_else(|| format!("+{at:#x} isn't a call"))?;
+        if code::leads_to(&call) != Some(target) {
+            return Err(format!("+{at:#x} doesn't call +{target:#x}"));
+        }
+        Ok(at)
+    }
+
+    /// Loads the adapter's extra arguments, then jumps to it. Every other argument stays as the call
+    /// passed it, those on the stack too.
+    fn stub(&self, see: &Seen, adapter: usize) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        for extra in self.extra {
+            let (Extra::Value(to, from) | Extra::Address(to, from) | Extra::Register(to, from)) = *extra;
+            let i = see.instruction(from as u32).ok_or_else(|| format!("+{from:#x} isn't there"))?;
+            if let Extra::Register(..) = extra {
+                let r = i.op0_register();
+                self.still(see, &i, r)?;
+                let n = r.number() as u8;
+                out.extend([0x49 | (n >> 3) << 2, 0x89, 0xc0 | (n & 7) << 3 | to as u8]);
+                continue;
+            }
+            let (base, by) = (i.memory_base(), i.memory_displacement64() as i64);
+            if displacement(&i).is_none() || i.memory_index() != Register::None {
+                return Err(format!("+{from:#x} doesn't name a place in memory"));
+            }
+            // Pushed since: where the call returns to
+            let by = by + if base == Register::RSP { 8 } else { 0 };
+            if !matches!(base, Register::RSP | Register::RBP) {
+                self.still(see, &i, base)?;
+            }
+            let by = i32::try_from(by).map_err(|_| "too far")?;
+            let n = base.number() as u8;
+            let op = if matches!(extra, Extra::Value(..)) { 0x8b } else { 0x8d };
+            out.extend([0x4c | n >> 3, op, 0x80 | (to as u8) << 3 | n & 7]);
+            if n & 7 == 4 {
+                out.push(0x24);
+            }
+            out.extend(by.to_le_bytes());
+        }
+        out.extend([0xff, 0x25, 0, 0, 0, 0]);
+        out.extend(adapter.to_le_bytes());
+        if out.len() > STUB { Err("its stub is too long".into()) } else { Ok(out) }
+    }
+
+    /// `r` holds at the call what it holds at `from`: one calls keep, not written in between
+    fn still(&self, see: &Seen, from: &Instruction, r: Register) -> Result<(), String> {
+        use Register::*;
+        let end = (see.find)(self.at as u32).map_or(0, |f| f.0 as u64);
+        if !matches!(r, RBX | RSI | RDI | R12 | R13 | R14 | R15) {
+            return Err(format!("{r:?} isn't kept up to the call"));
+        }
+        let start = from.next_ip();
+        let bytes = end.checked_sub(start).filter(|n| *n < 0x2000).and_then(|n| (see.bytes)(start as usize, n as usize)).ok_or("the call isn't after it")?;
+        let mut info = InstructionInfoFactory::new();
+        for i in code::instructions(start as u32, bytes) {
+            let writes = info.info(&i).used_registers().iter().any(|u| u.register().full_register() == r && !matches!(u.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess | OpAccess::None));
+            if writes {
+                return Err(format!("{r:?} is written at +{:#x}, before the call", i.ip()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Places read from Phoenix's own code instead of taken from the finder, which can take a lookalike
+/// for the real one: what a known call leads to, and the message menu's actions. One that can't be
+/// read is taken out, so its groups are off. So is one the finder has elsewhere: the evidence in that
+/// function would be about another than the one called. Not for BUILD, where places are what they are.
+fn settle<'a>(found: &mut known::Places, bytes: &dyn Fn(usize, usize) -> Option<&'a [u8]>) {
+    for (call, place) in groups().iter().flat_map(|g| g.layout.leads) {
+        let to = found.get(&(*call as u32)).filter(|f| f.1).and_then(|f| {
+            let bytes = (5..=15).rev().find_map(|n| bytes(f.0 as usize, n))?;
+            let i = code::instructions(f.0, bytes).into_iter().next().filter(|i| i.code() == Code::Call_rel32_64)?;
+            code::leads_to(&i)
+        });
+        match to {
+            Some(to) if found.get(&(*place as u32)).is_none_or(|f| f.0 == to) => found.insert(*place as u32, (to, true)),
+            _ => found.remove(&(*place as u32)),
+        };
+    }
+    targets::settle(found, bytes);
 }
 
 fn groups() -> Vec<Group> {
@@ -114,6 +374,8 @@ fn groups() -> Vec<Group> {
         discord_ops::group(),
         messages_http::group(),
         quests::group(),
+        blur::group(),
+        crate::page_element::group(),
     ]
 }
 
@@ -126,40 +388,82 @@ struct Pending {
 
 static PENDING: OnceLock<Vec<Pending>> = OnceLock::new();
 
-/// Runs in `DllMain` before Phoenix starts threads, on a build whose places are known already.
-/// Another build is searched after its first frame (`install_new`).
+/// The program file that's running, and the starter beside this DLL
+unsafe fn files() -> Option<(PathBuf, PathBuf)> {
+    Some((std::env::current_exe().ok()?, crate::own_dir()?.join("evi_starter.exe")))
+}
+
+/// The running Phoenix's bytes at a place in it
+unsafe fn image_bytes(img: &Image, at: usize, n: usize) -> Option<&'static [u8]> {
+    let a = img.base + at;
+    let in_text = a >= img.text.0 && a + n <= img.text.0 + img.text.1;
+    (in_text || img.rdata_left(a) >= n).then(|| std::slice::from_raw_parts(a as *const u8, n))
+}
+
+/// Runs in `DllMain` before Phoenix starts threads: finds the groups' places in this Phoenix, checks
+/// each group there, and points its call sites at one `PAGE_EXECUTE_READ` page. Defers I/O,
+/// `host::able`, and `retour` detours to `finalize()` on the worker thread.
 pub(crate) unsafe fn install(img: &Image) {
-    BASE.store(img.base, Ordering::Release);
-    if let Some(places) = sigs::known(img.id) {
-        place(img, sigs::set(places));
-    }
-}
-
-/// On the worker thread, once Phoenix is drawing: a build Evi hasn't met is searched, once.
-pub(crate) unsafe fn install_new(img: &Image) {
-    if PENDING.get().is_none() {
-        place(img, sigs::set(sigs::search(img)));
-        finalize(img);
-    }
-}
-
-/// Verifies every group and patches the verified call sites onto one `PAGE_EXECUTE_READ` page.
-/// Leaves `host::able` and `retour` detours to `finalize()` on the worker thread.
-unsafe fn place(img: &Image, places: &sigs::Places) {
-    let text = std::slice::from_raw_parts(img.text.0 as *const u8, img.text.1);
-    let mut verified: Vec<_> = groups()
-        .into_iter()
-        .map(|mut g| {
-            let r = g.verify_image(places, img, text).map(|slots| slots.into_iter().for_each(|(slot, now)| slot.store(now, Ordering::Release)));
-            if r.is_ok() {
-                // From here on, where they are in this build
-                for site in &mut g.sites {
-                    site.at = places.get(site.at).unwrap_or(site.at);
-                }
+    let found = if img.id == BUILD {
+        None
+    } else {
+        // Waited for only when nobody has read this build here yet (once per Discord update)
+        let read = files().ok_or("its files aren't where they should be".to_string()).and_then(|(exe, starter)| known::get(img.id, &exe, &starter, &places(), std::time::Duration::from_secs(5)));
+        match read {
+            Ok(mut p) => {
+                settle(&mut p, &|at, n| image_bytes(img, at, n));
+                Some(p)
             }
+            Err(e) => {
+                crate::log(&format!("places: this Phoenix couldn't be read ({e}); what needs it is off until the next start"));
+                Some(Default::default())
+            }
+        }
+    };
+    let find = |r: u32| found.as_ref().map_or(Some((r, true)), |f| f.get(&r).copied());
+    let bytes = |at: usize, n: usize| image_bytes(img, at, n);
+    let see = Seen { bytes: &bytes, find: &find };
+    // Nothing is wrong with the groups then: evi.rest isn't told they don't fit this Phoenix
+    let unread = found.as_ref().is_some_and(|f| f.is_empty());
+    let mut verified: Vec<(Group, Result<(), String>)> = groups()
+        .into_iter()
+        .map(|g| {
+            let r = if unread && !g.differences(&see).is_empty() {
+                Err("this Phoenix couldn't be read".into())
+            } else {
+                crate::pulls::placed(img, g.name, || {
+                    let bad = g.differences(&see);
+                    match bad.len() {
+                        0 => Ok(()),
+                        n => Err(format!("{n} differences in this Phoenix: {}", bad[..n.min(3)].join("; "))),
+                    }
+                })
+            };
             (g, r)
         })
         .collect();
+    let mut offsets: Vec<(u32, i32)> = verified
+        .iter()
+        .flat_map(|(g, _)| g.instructions().collect::<Vec<_>>())
+        .filter_map(|i| Some((i.ip() as u32, displacement(&see.instruction(i.ip() as u32)?)? as i32)))
+        .collect();
+    offsets.sort_unstable();
+    offsets.dedup();
+    let mut values: Vec<(u32, u64)> = verified
+        .iter()
+        .flat_map(|(g, _)| g.layout.values)
+        .filter_map(|&p| Some((p as u32, code::constant(&see.instruction(p as u32)?)?)))
+        .collect();
+    values.sort_unstable();
+    values.dedup();
+    let places = found.iter().flatten().map(|(&was, &(now, _))| (was, now)).collect::<Vec<_>>();
+    let nothing = found.is_some() && places.is_empty();
+    if HERE.set(Here { base: img.base, places, offsets, values }).is_err() || nothing {
+        return;
+    }
+    sidebar::ready_ids();
+
+    let mut group_slots = vec![Vec::new(); verified.len()];
     let fail_sites = |v: &mut [(Group, Result<(), String>)], msg: &str| {
         for (g, r) in v {
             if r.is_ok() && !g.sites.is_empty() {
@@ -167,45 +471,52 @@ unsafe fn place(img: &Image, places: &sigs::Places) {
             }
         }
     };
-    let total_sites: usize = verified.iter().filter(|(_, r)| r.is_ok()).map(|(g, _)| g.sites.len()).sum();
-    let stubs = if total_sites == 0 {
+    let total: usize = verified.iter().filter(|(_, r)| r.is_ok()).map(|(g, _)| g.sites.len()).sum();
+    let page = if total == 0 {
         None
-    } else if total_sites > 256 {
+    } else if total * STUB > 4096 {
         fail_sites(&mut verified, "too many native UI sites");
         None
-    } else if let Some(page) = tint::alloc_near(img.base) {
-        Some(page)
     } else {
-        fail_sites(&mut verified, "no space for native UI adapters");
-        None
+        let page = tint::alloc_near(img.base);
+        if page.is_none() {
+            fail_sites(&mut verified, "no space for native UI adapters");
+        }
+        page
     };
-
-    let mut group_slots = vec![Vec::new(); verified.len()];
-    if let Some(page) = stubs {
+    if let Some(page) = page {
         let mut cursor = 0usize;
         for ((g, r), slots) in verified.iter_mut().zip(&mut group_slots) {
-            if r.is_err() || g.sites.is_empty() {
+            if r.is_err() {
                 continue;
             }
             let mut planned = Vec::with_capacity(g.sites.len());
             for site in &g.sites {
-                let slot = page.add(cursor * 16);
-                if tint::rel32(img.base + site.at + 5, slot as usize).is_none() {
+                let made = site.calls(&see).and_then(|at| Ok((img.base + at as usize, site.stub(&see, site.adapter as usize)?)));
+                let (at, stub) = match made {
+                    Ok(m) => m,
+                    Err(_) if site.optional => continue,
+                    Err(e) => {
+                        *r = Err(e);
+                        break;
+                    }
+                };
+                let slot = page.add(cursor * STUB);
+                if tint::rel32(at + 5, slot as usize).is_none() {
                     *r = Err("adapter out of range".into());
-                    planned.clear();
                     break;
                 }
-                // jmp [rip] preserves every argument, including stack arguments.
-                slot.cast::<[u8; 6]>().write([0xff, 0x25, 0, 0, 0, 0]);
-                slot.add(6).cast::<*const ()>().write_unaligned(site.adapter);
-                planned.push((img.base + site.at, slot as usize));
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), slot, stub.len());
+                planned.push((at, slot as usize));
                 cursor += 1;
             }
-            *slots = planned;
+            if r.is_ok() {
+                *slots = planned;
+            }
         }
         let mut old = PAGE_PROTECTION_FLAGS(0);
         if let Err(err) = VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old)
-            .and_then(|()| FlushInstructionCache(GetCurrentProcess(), Some(page.cast()), cursor * 16))
+            .and_then(|()| FlushInstructionCache(GetCurrentProcess(), Some(page.cast()), cursor * STUB))
         {
             fail_sites(&mut verified, &err.to_string());
             group_slots.iter_mut().for_each(Vec::clear);
@@ -231,6 +542,13 @@ unsafe fn place(img: &Image, places: &sigs::Places) {
         })
         .collect();
     let _ = PENDING.set(pending);
+}
+
+/// Reads the Phoenix builds Discord downloads while it's open, before it restarts into them
+pub(crate) fn read_ahead() {
+    if let Some((exe, starter)) = unsafe { files() } {
+        let _ = std::thread::Builder::new().name("evi places".into()).spawn(move || known::ahead(exe, starter, places(), BUILD));
+    }
 }
 
 /// Runs on the worker thread before `Data::load()`: completes deferred detours (`fonts`,
@@ -276,6 +594,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_composer_actions"
                 | "native_discord_ops"
                 | "native_quests"
+                | "native_page"
         ) {
             crate::host::able(entry.name, ok);
         }
@@ -284,6 +603,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
             Err(e) => crate::log(&format!("Phoenix: {} off ({e})", entry.name)),
         }
     }
+    crate::host::able("here", history_ops_ready);
     let discord_ops_live = discord_ops_ready && history_ops_ready;
     let quests_live = quests_ready && history_ops_ready;
     let any_discord_ops = discord_ops_live || quests_live;
@@ -299,49 +619,127 @@ pub(crate) unsafe fn finalize(img: &Image) {
     }
 }
 
-static SCANNED_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// The scanned integrations that went in or never will, this run
+static SETTLED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// Plugins told that something doesn't work here while its integration was still being looked for:
+/// (plugin, integration)
+static TOLD_NO: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
 
-/// Installs the 7 signature/string-scanned native integrations (`scans.rs` cached; build-independent).
-pub(crate) unsafe fn install_scanned(img: &Image) {
-    if SCANNED_INSTALLED.swap(true, Ordering::AcqRel) {
+/// The integration a plugin's call can't do without. They're looked for after Phoenix's first frame
+/// on a build nobody has read yet, so "it doesn't work here" can be too early.
+pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
+    let (Call::Probe(r) | Call::Register { resource: r, .. } | Call::Update { resource: r, .. }) = call else { return None };
+    match r {
+        Resource::HideTyping => Some("native_typing"),
+        Resource::IdentifyProperties { .. } => Some("native_identify"),
+        Resource::Look(Look::PhoenixFonts { .. }) => Some("native_font_families"),
+        Resource::Sound { name, .. } if name == "message1" => Some("native_message_sound"),
+        _ => None,
+    }
+}
+
+/// A plugin asks for something `integration` does. Noted before it's answered: when the integration
+/// goes in only later, the plugin starts again (`start_again`).
+pub(crate) fn asked(plugin: &str, integration: &'static str) {
+    if SETTLED.lock().unwrap_or_else(|e| e.into_inner()).contains(&integration) {
         return;
     }
-    let items: [(&str, Result<(), String>); 7] = [
-        ("native_commands", crate::native_commands::install(img)),
-        ("native_font_families", fonts::install(img)),
-        ("native_message_sound", notifications::install(img)),
-        ("native_share_picker", voice::install(img)),
-        ("native_navigation", navigation::install(img)),
-        ("native_identify", identify::install(img)),
-        ("native_presence", presence::install(img)),
+    let mut g = TOLD_NO.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.iter().any(|(p, i)| p == plugin && *i == integration) {
+        g.push((plugin.into(), integration));
+    }
+}
+
+fn settled(name: &'static str) {
+    SETTLED.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+}
+
+/// The plugins that asked for one of `now_in` before it was in
+fn told_no(now_in: &[&str]) -> Vec<String> {
+    let all = std::mem::take(&mut *TOLD_NO.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut ids: Vec<String> = all.into_iter().filter(|(_, i)| now_in.contains(i)).map(|(p, _)| p).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Plugins ask what works once, as they start: those told "not here" about an integration that has
+/// gone in since start again
+fn start_again(now_in: &[&str]) {
+    let ids = told_no(now_in);
+    for id in &ids {
+        crate::log(&format!("plugins: {id} starts again: what it asked for works now"));
+        crate::plugins::unload(id);
+    }
+    if !ids.is_empty() {
+        crate::plugins::resync();
+    }
+}
+
+/// Installs the 7 signature/string-scanned native integrations (`scans.rs` cached; build-independent).
+/// Before the plugins load (`early`), those whose places are known; the others once Phoenix's first
+/// frame is out, as they're searched for.
+pub(crate) unsafe fn install_scanned(img: &Image, early: bool) {
+    let items: [(&'static str, fn(&Image), unsafe fn(&Image) -> Result<(), String>); 7] = [
+        ("native_commands", |i| drop(crate::native_commands::find(i).and_then(|f| crate::native_commands::find_resolver(i, f.table))), crate::native_commands::install),
+        ("native_font_families", |i| drop(fonts::find(i)), fonts::install),
+        ("native_message_sound", |i| drop(notifications::find(i)), notifications::install),
+        ("native_navigation", |i| drop(navigation::find(i)), navigation::install),
+        ("native_identify", |i| drop(identify::find(i)), identify::install),
+        ("native_typing", |i| drop(typing::find(i)), typing::install),
+        ("native_presence", |i| drop(presence::find(i)), presence::install),
     ];
-    for (name, res) in items {
+    let mut late = Vec::new();
+    for (name, look, put) in items {
+        if SETTLED.lock().unwrap_or_else(|e| e.into_inner()).contains(&name) {
+            continue;
+        }
+        if early && !crate::pulls::is_off(img.id, name) && !crate::scans::kept(|| look(img)) {
+            continue;
+        }
+        let res = crate::pulls::hook(img, name, || put(img));
         let ok = res.is_ok();
         crate::host::able(name, ok);
         if name == "native_identify" {
             crate::host::able("identify_properties", ok);
+        }
+        settled(name);
+        if ok && !early {
+            late.push(name);
         }
         match res {
             Ok(()) => crate::log(&format!("Phoenix: {name} ready")),
             Err(e) => crate::log(&format!("Phoenix: {name} off ({e})")),
         }
     }
+    if !early {
+        start_again(&late);
+    }
 }
 
-/// For `lib.rs::check_build` / `bin/probe.rs`: verifies every integration without patching.
-pub(crate) unsafe fn check(img: &Image) -> Vec<(&'static str, &'static str, Result<(), String>)> {
+/// For `lib.rs::check_build` / `bin/probe.rs`: verifies scanned + exact-build integrations without patching.
+pub(crate) unsafe fn check(img: &Image, exe: &std::path::Path) -> Vec<(&'static str, &'static str, Result<(), String>)> {
     let mut out = vec![
-        ("native_commands", "native_commands", crate::native_commands::find(img).map(|f| crate::log(&format!("commands: table {:#x} ({}), collect {:#x}, classify {:#x}, submit {:#x}", f.table - img.base, f.builtins, f.collect - img.base, f.classify - img.base, f.submit_site - img.base)))),
+        ("native_commands", "native_commands", crate::native_commands::find(img).map(|f| crate::log(&format!("commands: table {:#x} ({}), collect {:#x}, classify {:#x}, submit {:#x}, trigger {:#x}, empties {}", f.table - img.base, f.builtins, f.collect - img.base, f.classify - img.base, f.submit_site - img.base, f.trigger.map_or(0, |t| t - img.base), f.empties)))),
         ("native_command_options", "", crate::native_commands::find(img).and_then(|f| crate::native_commands::find_resolver(img, f.table)).map(|r| crate::log(&format!("commands: resolve {:#x}", r.resolve - img.base)))),
         ("native_font_families", "native_font_families", fonts::find(img).map(|(l, s)| crate::log(&format!("fonts: local {:#x}, shared {:#x}", l - img.base, s - img.base)))),
         ("native_message_sound", "native_message_sound", notifications::find(img).map(|f| crate::log(&format!("notifications: submit {:#x}", f - img.base)))),
-        ("native_share_picker", "", voice::find(img).map(|f| crate::log(&format!("voice: stream label {:#x}", f - img.base)))),
         ("native_navigation", "native_navigation", navigation::find(img).map(|f| crate::log(&format!("navigation: open {:#x}", f - img.base)))),
         ("native_identify", "identify_properties", identify::find(img).map(|(f, d)| crate::log(&format!("identify: serialize {:#x}, dealloc {:?}", f - img.base, d.map(|a| a - img.base))))),
+        ("native_typing", "hide_typing", typing::find(img).map(|f| crate::log(&format!("typing: note {:#x}", f - img.base)))),
         ("native_presence", "native_presence", presence::find(img).map(|f| crate::log(&format!("presence: send {:#x}", f - img.base)))),
     ];
-    let text = std::slice::from_raw_parts(img.text.0 as *const u8, img.text.1);
-    let places = sigs::known(img.id).unwrap_or_else(|| sigs::search(img));
+    let mut found = match (img.id == BUILD, files()) {
+        (true, _) => None,
+        (_, Some((_, starter))) => known::get(img.id, exe, &starter, &places(), std::time::Duration::from_secs(30)).map_err(|e| crate::log(&format!("places: {e}"))).ok().or(Some(Default::default())),
+        _ => Some(Default::default()),
+    };
+    if let Some(p) = &mut found {
+        settle(p, &|at, n| image_bytes(img, at, n));
+    }
+    let find = |r: u32| found.as_ref().map_or(Some((r, true)), |f| f.get(&r).copied());
+    let bytes = |at: usize, n: usize| image_bytes(img, at, n);
+    let see = Seen { bytes: &bytes, find: &find };
     out.extend(groups().into_iter().map(|g| {
         let features = match g.name {
             "native_person_rows" => "native_person_rows, chat_header, member_list, dm_list, friends_list",
@@ -356,12 +754,32 @@ pub(crate) unsafe fn check(img: &Image) -> Vec<(&'static str, &'static str, Resu
             "native_history_ops" => "native_history_ops",
             "native_discord_ops" => "native_discord_ops, discord_ops, ext.discord_ops",
             "native_quests" => "native_quests, discord_ops, ext.discord_ops",
+            "native_blur" => "fast image previews",
+            "native_page" => "Evi's pages in GPUI's own frame",
             _ => "",
         };
-        let res = g.verify_image(&places, img, text).map(|_| ());
+        let bad = g.differences(&see);
+        let res = if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) };
         (g.name, features, res)
     }));
     out
+}
+
+/// Every place in Phoenix the hooks above name, as in the build they were written against
+pub fn places() -> std::collections::BTreeSet<u32> {
+    groups().iter().flat_map(Group::places).map(|r| r as u32).collect()
+}
+
+/// How each group fares in a Phoenix file, for `atlas check`: (group, what isn't as it needs it)
+pub fn trial(p: &code::Program, found: &known::Places, build: u64) -> Vec<(&'static str, Vec<String>)> {
+    let bytes = |at: usize, n: usize| p.at(at, n);
+    let mut found = found.clone();
+    if build != BUILD {
+        settle(&mut found, &bytes);
+    }
+    let find = |r: u32| found.get(&r).copied();
+    let see = Seen { bytes: &bytes, find: &find };
+    groups().iter().map(|g| (g.name, g.differences(&see))).collect()
 }
 
 #[cfg(test)]
@@ -369,65 +787,134 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unique_calls_and_checks() {
+    fn every_site_is_one_groups_and_nothing_works_in_an_unknown_phoenix() {
+        let see = Seen { bytes: &|_, _| None, find: &|_| None };
         let mut seen = std::collections::HashSet::new();
-        let mut total_sites = 0usize;
+        let mut sites = 0;
         for group in groups() {
-            assert!(group.verify_text(&sigs::Places::reference(), 0, &[]).is_err(), "{}", group.name);
-            total_sites += group.sites.len();
-            for site in group.sites {
+            assert!(!group.differences(&see).is_empty(), "{}", group.name);
+            sites += group.sites.len();
+            for site in &group.sites {
                 assert!(seen.insert(site.at), "duplicate site +{:#x}", site.at);
                 assert!(!site.adapter.is_null());
             }
+            // What they read offsets from is in the evidence, so it's checked
+            let evidence: std::collections::HashSet<usize> = group.instructions().map(|i| i.ip() as usize).collect();
+            let extras = group.sites.iter().flat_map(|s| s.extra).map(|e| match *e {
+                Extra::Value(_, p) | Extra::Address(_, p) | Extra::Register(_, p) => p,
+            });
+            for p in extras.chain(group.layout.moves.iter().flat_map(|m| m.iter().copied())).chain(group.layout.apart.iter().flat_map(|a| [a.0, a.1])).chain(group.layout.leads.iter().map(|l| l.0)).chain(group.layout.values.iter().copied()) {
+                assert!(evidence.contains(&p), "{}: +{p:#x} isn't in its evidence", group.name);
+            }
         }
-        assert!(total_sites <= 256, "all stubs must fit in one 4KB page");
+        assert!(sites * STUB <= 4096, "all stubs must fit in one 4KB page");
     }
 
-    /// Static files only; nothing is run. Several builds, separated by `;`.
+    /// Before the plugins load, only what's known goes in (or is known not to be there); a plugin that
+    /// asked for the rest too early is remembered until that is in
     #[test]
-    #[ignore = "set EVI_PHOENIX_STATIC to unmodified Discord.exe files"]
-    fn offline_image() {
-        use sigs::Code;
-        for path in std::env::split_paths(&std::env::var_os("EVI_PHOENIX_STATIC").unwrap()) {
-            let file = sigs::tests::File::open(&path);
-            let t = std::time::Instant::now();
-            let places = sigs::resolve(&file);
-            println!("{} (build {:016x}): searched in {} ms", path.display(), file.id, t.elapsed().as_millis());
-            if let Some(known) = sigs::known(file.id) {
-                for name in sigs::named() {
-                    assert_eq!(places.get(name), known.get(name), "{name:#x}");
-                }
-            }
-            let (start, text) = file.text();
-            let mut text = text.to_vec();
-            for group in groups() {
-                let slots = match group.verify_text(&places, start, &text) {
-                    Ok(slots) => slots,
-                    Err(e) => {
-                        println!("  {} off: {e}", group.name);
-                        assert!(sigs::known(file.id).is_none(), "{} is off on a build Evi knows", group.name);
-                        continue;
-                    }
-                };
-                for &(name, expected) in group.data {
-                    assert_eq!(file.bytes(places.get(name).unwrap(), expected.len()), Some(expected), "{name:#x}");
-                }
-                // One changed byte anywhere in a call, or in evidence, turns the group off
-                for site in &group.sites {
-                    let i = places.get(site.at).unwrap() - start + 1;
-                    text[i] ^= 1;
-                    assert!(group.verify_text(&places, start, &text).is_err());
-                    text[i] ^= 1;
-                }
-                for &(name, _) in group.evidence {
-                    let i = places.get(name).unwrap() - start;
-                    text[i] ^= 1;
-                    assert!(group.verify_text(&places, start, &text).is_err(), "unchanged at {name:x}");
-                    text[i] ^= 1;
-                }
-                let slots: Vec<String> = slots.iter().map(|s| format!("{:#x}", s.1)).collect();
-                println!("  {} on: {} calls, {} checks, slots [{}]", group.name, group.sites.len(), group.evidence.len() + group.data.len(), slots.join(", "));
-            }
-        }
+    fn what_goes_in_late_is_told_to_plugins_that_asked() {
+        let _env = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("evi-late-test-{}", std::process::id()));
+        std::env::set_var("LOCALAPPDATA", &root);
+        let img = unsafe { Image::current() }.unwrap();
+        crate::scans::get(img.id, "notif:submit1", |_| true, Vec::new);
+        unsafe { install_scanned(&img, true) };
+        assert_eq!(*SETTLED.lock().unwrap(), ["native_message_sound"]);
+
+        let ctx = crate::host::HostCtx::new("asks-early");
+        let ask = |r: Resource| crate::plugins::services::exchange(&ctx, &serde_json::to_string(&Call::Probe(r)).unwrap());
+        ask(Resource::HideTyping);
+        ask(Resource::HideTyping);
+        ask(Resource::IdentifyProperties { browser: Some("x".into()), os: None, device: None });
+        assert_eq!(told_no(&["native_typing"]), ["asks-early"]);
+        // Once it's in (or never will be), the answer is the last one
+        settled("native_typing");
+        ask(Resource::HideTyping);
+        assert!(told_no(&["native_typing"]).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every `at(..)` and `offset(..)` in the hooks names a place some group has checked
+    #[test]
+    fn the_atlas_has_every_place() {
+        let atlas = crate::places::atlas::Atlas::read(include_bytes!("../atlas.bin")).unwrap();
+        assert_eq!(atlas.places.iter().copied().collect::<std::collections::BTreeSet<_>>(), places(), "run `atlas make` again");
+    }
+
+    /// What a known call leads to is the place, unless the finder has it elsewhere
+    #[test]
+    fn a_place_is_where_its_call_leads() {
+        let (call, place) = groups().iter().find_map(|g| g.layout.leads.first().copied()).unwrap();
+        let (call, place) = (call as u32, place as u32);
+        // call +0x100, and something else
+        let code: &[u8] = &[0xe8, 0xfb, 0, 0, 0, 0x48, 0x89, 0x45, 0x40];
+        let bytes = |at: usize, n: usize| code.get(at..at + n);
+        let settled = |before: &[(u32, (u32, bool))]| {
+            let mut found: known::Places = before.iter().copied().collect();
+            settle(&mut found, &bytes);
+            found.get(&place).copied()
+        };
+        assert_eq!(settled(&[(call, (0, true))]), Some((0x100, true)));
+        assert_eq!(settled(&[(call, (0, true)), (place, (0x100, false))]), Some((0x100, true)));
+        assert_eq!(settled(&[(call, (0, true)), (place, (0x200, true))]), None);
+        // The call isn't sure, isn't a call, or isn't there at all
+        assert_eq!(settled(&[(call, (0, false)), (place, (0x100, true))]), None);
+        assert_eq!(settled(&[(call, (5, true)), (place, (0x100, true))]), None);
+        assert_eq!(settled(&[(place, (0x100, true))]), None);
+    }
+
+    /// A field's place that's a constant in the code may change, nothing else about it
+    #[test]
+    fn values_are_read_where_the_code_found_has_them() {
+        static OFF: AtomicBool = AtomicBool::new(false);
+        // mov ecx, 0x7e0; add rcx, [rax]; mov r8, rbx
+        const WAS: &[u8] = &[0xb9, 0xe0, 0x07, 0, 0, 0x48, 0x03, 0x08, 0x49, 0x89, 0xd8];
+        let group = || Group {
+            name: "made up",
+            active: &OFF,
+            evidence: &[(0x1000, WAS)],
+            data: &[],
+            uses: &[],
+            layout: Layout { values: &[0x1000], ..Default::default() },
+            sites: vec![],
+            hook: None,
+        };
+        let differences = |code: &[u8]| {
+            let code = code.to_vec().leak();
+            let bytes = |at: usize, n: usize| code.get(at..at + n).map(|b| &*b);
+            group().differences(&Seen { bytes: &bytes, find: &|r| Some((r - 0x1000, true)) }).len()
+        };
+        let with = |at: usize, b: u8| {
+            let mut code = WAS.to_vec();
+            code[at] = b;
+            differences(&code)
+        };
+        assert_eq!([with(0, 0xb9), with(1, 0x48), with(2, 0x08)], [0, 0, 0]);
+        // Not aligned, too far, another instruction after it
+        assert_eq!([with(1, 0xe1), with(3, 1), with(6, 0x2b)].map(|n| n > 0), [true; 3]);
+        assert_eq!(value(0x1000, 0x7e0), 0x7e0);
+    }
+
+    /// A made-up Phoenix: one function that keeps an id in its frame, at another place than before
+    #[test]
+    fn stubs_read_where_the_code_found_keeps_things() {
+        // mov [rbp+0x40],rax; lea rdx,[rbx+0x20]; mov rdi,rcx; call +0x100
+        let code: &[u8] = &[0x48, 0x89, 0x45, 0x40, 0x48, 0x8d, 0x53, 0x20, 0x48, 0x89, 0xcf, 0xe8, 0xf0, 0, 0, 0];
+        let bytes = |at: usize, n: usize| code.get(at..at + n);
+        let find = |r: u32| Some((r - 0x1000, true));
+        let see = Seen { bytes: &bytes, find: &find };
+        let make = |extra| Site::with(0x100b, 0x1100, std::ptr::null(), extra).stub(&see, 0x1122_3344_5566_7788);
+        let jump = [0xff, 0x25, 0, 0, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+        let with = |b: &[u8]| Ok([b, &jump[..]].concat());
+        assert_eq!(make(&[]), with(&[]));
+        assert_eq!(make(&[Extra::Value(Arg::R8, 0x1000)]), with(&[0x4c, 0x8b, 0x85, 0x40, 0, 0, 0]));
+        assert_eq!(make(&[Extra::Address(Arg::R9, 0x1004)]), with(&[0x4c, 0x8d, 0x8b, 0x20, 0, 0, 0]));
+        assert_eq!(make(&[Extra::Register(Arg::R9, 0x1008)]), with(&[0x49, 0x89, 0xf9]));
+        assert!(Site::new(0x100b, 0x1100, std::ptr::null()).calls(&see).is_ok());
+        assert!(Site::new(0x100b, 0x1104, std::ptr::null()).calls(&see).is_err());
+        // rcx isn't kept over calls, and a register written before the call isn't what it was
+        assert!(Site::with(0x100b, 0x1100, std::ptr::null(), &[Extra::Address(Arg::R9, 0x1004)]).still(&see, &see.instruction(0x1000).unwrap(), Register::RCX).is_err());
+        assert!(Site::new(0x100b, 0x1100, std::ptr::null()).still(&see, &see.instruction(0x1000).unwrap(), Register::RDI).is_err());
     }
 }
