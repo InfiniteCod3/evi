@@ -6,7 +6,8 @@
 //! plugins that asked for its event, in place, before Phoenix reads it.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use retour::GenericDetour;
 
@@ -38,7 +39,7 @@ static HOOK: OnceLock<GenericDetour<InflateFn>> = OnceLock::new();
 /// plugin replaced goes to Phoenix as a clone of Evi's bytes, so its buffer comes from Phoenix's own
 /// allocator and Phoenix frees it as it frees any message. (The message it replaces, also Phoenix's,
 /// is left alone: a few KB for each message a plugin changed.)
-type CloneFn = unsafe extern "win64" fn(*mut [usize; 3], *const [usize; 3]) -> *mut [usize; 3];
+pub(crate) type CloneFn = unsafe extern "win64" fn(*mut [usize; 3], *const [usize; 3]) -> *mut [usize; 3];
 static CLONE: OnceLock<CloneFn> = OnceLock::new();
 
 /// `push rbp; push r14; push rsi; push rdi; push rbx; sub rsp,0x20; lea rbp,[rsp+0x20]; mov rdi,rcx;
@@ -62,13 +63,49 @@ unsafe fn put(o: &mut Inflated, v: &[u8]) {
         o.len = v.len();
         return;
     }
-    let Some(clone) = CLONE.get() else { return };
+    let Some(&clone) = CLONE.get() else { return };
+    if let Some(out) = vec(clone, v) {
+        (o.cap, o.ptr, o.len) = (out[0], out[1] as *mut u8, out[2]);
+    }
+}
+
+/// Phoenix's own `Vec<u8>` (cap, ptr, len) of these bytes
+pub(crate) unsafe fn vec(clone: CloneFn, v: &[u8]) -> Option<[usize; 3]> {
     let from = [v.len(), v.as_ptr() as usize, v.len()];
     let mut out = [0usize; 3];
     clone(&mut out, &from);
-    if out[1] != 0 && out[2] == v.len() {
-        (o.cap, o.ptr, o.len) = (out[0], out[1] as *mut u8, out[2]);
+    (out[1] != 0 && out[2] == v.len()).then_some(out)
+}
+
+/// Closed until Evi's plugins have started. Discord can sign in before they have, and READY isn't
+/// sent twice, so its events wait here.
+struct StartGate(Mutex<bool>, Condvar);
+
+static PLUGINS_STARTED: StartGate = StartGate::new();
+const LONGEST_HOLD: Duration = Duration::from_secs(5);
+
+impl StartGate {
+    const fn new() -> Self {
+        Self(Mutex::new(false), Condvar::new())
     }
+
+    fn open(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.1.notify_all();
+    }
+
+    /// Opens by itself after `limit`: Discord must sign in even when a plugin hangs while starting.
+    fn pass(&self, limit: Duration) {
+        let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !*open {
+            let (mut open, _) = self.1.wait_timeout_while(open, limit, |open| !*open).unwrap_or_else(|e| e.into_inner());
+            *open = true;
+        }
+    }
+}
+
+pub fn plugins_started() {
+    PLUGINS_STARTED.open();
 }
 
 /// Finds everything `install` patches, changing nothing (for checking a Phoenix build)
@@ -95,10 +132,35 @@ unsafe extern "C" fn inflate_hook(out: *mut Inflated, this: *mut c_void, wire: *
     if !r.is_null() {
         let o = &*r;
         if o.tag == 0 && (o.cap as isize) >= 0 && !o.ptr.is_null() && o.len > 0 && o.len <= o.cap {
-            if let Some(v) = crate::plugins::gateway(std::slice::from_raw_parts_mut(o.ptr, o.len)) {
+            PLUGINS_STARTED.pass(LONGEST_HOLD);
+            if let Some(v) = crate::plugins::gateway_on(this as usize, std::slice::from_raw_parts_mut(o.ptr, o.len)) {
                 put(&mut *r, &v);
             }
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn events_wait_for_plugins_but_not_forever() {
+        let gate = StartGate::new();
+        std::thread::scope(|s| {
+            let event = s.spawn(|| gate.pass(Duration::from_secs(30)));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!event.is_finished());
+            gate.open();
+        });
+        gate.pass(Duration::from_secs(30));
+
+        let hung = StartGate::new();
+        hung.pass(Duration::from_millis(20));
+        let after = Instant::now();
+        hung.pass(Duration::from_secs(30));
+        assert!(after.elapsed() < Duration::from_secs(5), "one timeout opens it for every later event");
+    }
 }

@@ -404,12 +404,32 @@ pub(crate) fn seen(payload: &[u8]) {
     }
 }
 
-/// Another account, or none
-pub(crate) fn reset() {
+/// Runs what changes another part of the status, such as online or idle, through Phoenix. A write from
+/// here replaces all of it, so none starts before Discord has told of the change.
+pub(crate) fn beside<T>(change: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _writing = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = saving();
+    let events = known().0;
+    let done = change()?;
+    let told = (0..60).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        known().0 != events
+    });
+    if !told {
+        forget();
+    }
+    Ok(done)
+}
+
+fn forget() {
     let mut k = known();
     k.0 += 1;
     k.1 = None;
-    drop(k);
+}
+
+/// Another account, or none
+pub(crate) fn reset() {
+    forget();
     saves().want = None;
     super::presence::try_again();
 }

@@ -7,11 +7,13 @@
 //! foreground-focus gating (so owned plugin windows like Redactor+ can drive them cleanly) and use
 //! dedicated rate-limit buckets honoring Discord's real 429 `retry_after_ms`.
 //!
-//! Custom statuses (`native_ui::custom_status`) and the connected Spotify account's player
-//! (`native_ui::spotify`) work in the background too, one at a time each.
-use super::*;
-use crate::native_ui::{messages_http::HttpOpError, quests::QuestOpError};
-use evi_plugin::extensions::discord::DiscordOp;
+//! `SetStatus` (`native_ui::client_ops`), custom statuses (`native_ui::custom_status`) and the
+//! connected Spotify account's player (`native_ui::spotify`) work in the background too, one at a time
+//! each: a schedule may set yours while you're away. Changing a status needs your yes, once for each
+//! plugin; `RestoreCustomStatus` only gives back what was yours.
+use super::{consent::Consent, *};
+use crate::native_ui::{client_ops, custom_status, messages_http::HttpOpError, quests::QuestOpError};
+use evi_plugin::extensions::discord::{DiscordOp, Status};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Mutex,
@@ -26,10 +28,24 @@ const MSG_MUTATE_MAX_OPS_PER_WINDOW: usize = 10;
 const MSG_MUTATE_MIN_OP_SPACING: Duration = Duration::from_millis(200);
 const QUEST_PROGRESS_MAX_OPS_PER_WINDOW: usize = 30;
 const QUEST_ACTION_MAX_OPS_PER_WINDOW: usize = 15;
-const STATUS_MAX_OPS_PER_WINDOW: usize = 8;
-const STATUS_MIN_OP_SPACING: Duration = Duration::from_millis(1_000);
+const STATUS_MAX_OPS_PER_WINDOW: usize = 4;
+const CUSTOM_STATUS_MAX_OPS_PER_WINDOW: usize = 8;
+const CUSTOM_STATUS_MIN_OP_SPACING: Duration = Duration::from_millis(1_000);
 const LOOKUP_MAX_OPS_PER_WINDOW: usize = 5;
 const LOOKUP_MIN_OP_SPACING: Duration = Duration::from_millis(1_000);
+
+pub(super) static STATUS: Consent = Consent {
+    file: "status-access.json",
+    row: "evi.status-access",
+    title: "Changing your status",
+    asks: "change your status?",
+    allowed: |_| "It can set online, idle, do not disturb or invisible, and your custom status, also while you're away. Others see it.".into(),
+    refused: "It can't change your status.",
+    // A yes to "" didn't cover custom statuses
+    scope: |_| "custom",
+    bit: 32,
+    answers: Mutex::new(None),
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Bucket {
@@ -38,6 +54,7 @@ enum Bucket {
     QuestProgress,
     QuestAction,
     Status,
+    CustomStatus,
     Lookup,
 }
 
@@ -49,7 +66,8 @@ impl Bucket {
             | DiscordOp::QuestVideoProgress { .. }
             | DiscordOp::QuestHeartbeat { .. } => Self::QuestProgress,
             DiscordOp::EnrollQuest { .. } | DiscordOp::ClaimQuestReward { .. } => Self::QuestAction,
-            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => Self::Status,
+            DiscordOp::SetStatus { .. } => Self::Status,
+            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => Self::CustomStatus,
             DiscordOp::SpotifyPlayer => Self::Lookup,
             _ => Self::Chat,
         }
@@ -66,6 +84,7 @@ impl Bucket {
             Self::QuestProgress => QUEST_PROGRESS_MAX_OPS_PER_WINDOW,
             Self::QuestAction => QUEST_ACTION_MAX_OPS_PER_WINDOW,
             Self::Status => STATUS_MAX_OPS_PER_WINDOW,
+            Self::CustomStatus => CUSTOM_STATUS_MAX_OPS_PER_WINDOW,
             Self::Lookup => LOOKUP_MAX_OPS_PER_WINDOW,
         }
     }
@@ -74,14 +93,14 @@ impl Bucket {
         match self {
             Self::Chat => CHAT_MIN_OP_SPACING,
             Self::MessageMutate => MSG_MUTATE_MIN_OP_SPACING,
-            Self::QuestProgress | Self::QuestAction => Duration::ZERO,
-            Self::Status => STATUS_MIN_OP_SPACING,
+            Self::QuestProgress | Self::QuestAction | Self::Status => Duration::ZERO,
+            Self::CustomStatus => CUSTOM_STATUS_MIN_OP_SPACING,
             Self::Lookup => LOOKUP_MIN_OP_SPACING,
         }
     }
 
     const fn single_inflight(self) -> bool {
-        matches!(self, Self::Chat | Self::Status | Self::Lookup)
+        matches!(self, Self::Chat | Self::Status | Self::CustomStatus | Self::Lookup)
     }
 }
 
@@ -133,8 +152,41 @@ pub(crate) fn supports(op: &DiscordOp) -> bool {
         | DiscordOp::ClaimQuestReward { .. }
         | DiscordOp::QuestVideoProgress { .. }
         | DiscordOp::QuestHeartbeat { .. } => crate::native_ui::quests::available() || cfg!(test),
+        DiscordOp::SetStatus { .. } => client_ops::can_status() || cfg!(test),
+        DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => crate::native_ui::rest::available() || cfg!(test),
         _ => false,
     }
+}
+
+/// Whether it takes your yes to `STATUS`
+fn changes_status(op: &DiscordOp) -> bool {
+    matches!(op, DiscordOp::SetStatus { .. } | DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus)
+}
+
+/// A plugin checked for this operation, so its settings let you answer before it asks
+pub(super) fn probed(ctx: &HostCtx, op: &DiscordOp) {
+    if changes_status(op) {
+        STATUS.may_ask(ctx);
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn still_ahead(at_ms: u64, now_ms: u64) -> Result<u64, Error> {
+    at_ms.checked_sub(now_ms).filter(|&left| left > 0).ok_or_else(|| Error::Invalid("the end time has passed".into()))
+}
+
+/// Phoenix's number for a status, in its own menu's order
+fn status_code(status: Status) -> Result<u8, Error> {
+    Ok(match status {
+        Status::Online => 0,
+        Status::Idle => 1,
+        Status::Dnd => 2,
+        Status::Invisible => 3,
+        _ => return Err(Error::Unsupported),
+    })
 }
 
 fn acquire_slot(plugin_id: &str, bucket: Bucket, now: Instant) -> Result<InflightGuard, Error> {
@@ -207,12 +259,31 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
             | DiscordOp::ClaimQuestReward { .. }
             | DiscordOp::QuestVideoProgress { .. }
             | DiscordOp::QuestHeartbeat { .. }
+            | DiscordOp::SetStatus { .. }
             | DiscordOp::SetCustomStatus(_)
             | DiscordOp::ClearCustomStatus
             | DiscordOp::RestoreCustomStatus
             | DiscordOp::SpotifyPlayer
     ) {
         return Err(Error::Unsupported);
+    }
+    if let DiscordOp::SetStatus { expires_at_ms: Some(at), .. } = op {
+        still_ahead(at, unix_ms())?;
+    }
+
+    if changes_status(&op) {
+        match STATUS.answer(ctx) {
+            Some(true) => {}
+            Some(false) => return Err(Error::Refused),
+            None => {
+                return STATUS.ask(ctx, move |ctx, ticket, yes| {
+                    let started = if yes { perform(ctx, tag, op) } else { Err(Error::Refused) };
+                    if let Err(e) = started {
+                        complete(ctx, ticket, tag, Err(e));
+                    }
+                })
+            }
+        }
     }
 
     let bucket = Bucket::for_op(&op);
@@ -349,30 +420,27 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
                             "terminal": terminal,
                         }))
                     }
-                    DiscordOp::SetCustomStatus(status) => crate::native_ui::custom_status::set(
+                    DiscordOp::SetStatus { status, expires_at_ms } => {
+                        let ends_in = expires_at_ms.map(|at| still_ahead(at, unix_ms())).transpose()?;
+                        let code = status_code(status)?;
+                        custom_status::beside(|| client_ops::set_status(code, ends_in)).map_err(Error::Failed)?;
+                        Ok(json!({ "status": status, "expires_at_ms": expires_at_ms }))
+                    }
+                    DiscordOp::SetCustomStatus(status) => custom_status::set(
                         &worker_ctx.id,
                         account,
-                        crate::native_ui::custom_status::Custom {
+                        custom_status::Custom {
                             text: status.text.unwrap_or_default(),
                             emoji_id: status.emoji_id.map_or(0, |id| id.get()),
                             emoji_name: status.emoji_name.unwrap_or_default(),
                             expires_at_ms: status.expires_at_ms.unwrap_or(0),
                         },
-                        || {
-                            crate::discord::confirmed() == Some(account)
-                                && worker_ctx.alive.read().is_ok_and(|alive| *alive)
-                        },
+                        || crate::discord::confirmed() == Some(account) && worker_ctx.alive.read().is_ok_and(|alive| *alive),
                     )
                     .map_err(format_http_error),
-                    DiscordOp::ClearCustomStatus => {
-                        crate::native_ui::custom_status::clear(&worker_ctx.id, account).map_err(format_http_error)
-                    }
-                    DiscordOp::RestoreCustomStatus => {
-                        crate::native_ui::custom_status::restore(&worker_ctx.id, account).map_err(format_http_error)
-                    }
-                    DiscordOp::SpotifyPlayer => {
-                        crate::native_ui::spotify::player(account).map_err(format_http_error)
-                    }
+                    DiscordOp::ClearCustomStatus => custom_status::clear(&worker_ctx.id, account).map_err(format_http_error),
+                    DiscordOp::RestoreCustomStatus => custom_status::restore(&worker_ctx.id, account).map_err(format_http_error),
+                    DiscordOp::SpotifyPlayer => crate::native_ui::spotify::player(account).map_err(format_http_error),
                     _ => Err(Error::Unsupported),
                 }
             })();
@@ -408,6 +476,7 @@ mod tests {
             platform: Some(0),
             location: Some(11),
         }));
+        assert!(supports(&DiscordOp::SetStatus { status: Status::Dnd, expires_at_ms: None }));
         assert!(supports(&DiscordOp::ClearCustomStatus));
         assert!(supports(&DiscordOp::RestoreCustomStatus));
         assert!(supports(&DiscordOp::SpotifyPlayer));
@@ -495,16 +564,46 @@ mod tests {
     }
 
     #[test]
+    fn a_status_needs_your_yes_and_an_end_ahead_of_now() {
+        let _alone = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-status-access-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Evi")).unwrap();
+        std::env::set_var("APPDATA", &root);
+        let ctx = HostCtx::new("status-access-test");
+        let idle = |expires_at_ms| DiscordOp::SetStatus { status: Status::Idle, expires_at_ms };
+
+        assert!(matches!(perform(&ctx, 1, idle(Some(1))), Err(Error::Invalid(_))));
+        assert_eq!(still_ahead(5_000, 2_000), Ok(3_000));
+        assert!(still_ahead(5_000, 5_000).is_err() && still_ahead(5_000, 6_000).is_err());
+
+        let shows_row = || consent::rows(&ctx).any(|i| matches!(i, crate::plugins::UiItem::Row { id, .. } if id == STATUS.row));
+        probed(&ctx, &DiscordOp::RefreshQuests);
+        assert!(!shows_row());
+        probed(&ctx, &idle(None));
+        assert!(shows_row(), "you can answer before it asks");
+        STATUS.set(&ctx, false);
+        assert_eq!(perform(&ctx, 2, idle(None)), Err(Error::Refused));
+        assert!(ctx.people.lock().unwrap().review.is_none(), "it isn't asked twice");
+
+        consent::forget(&ctx.id);
+        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn statuses_are_numbered_as_in_phoenix() {
+        assert_eq!([Status::Online, Status::Idle, Status::Dnd, Status::Invisible].map(|s| status_code(s).unwrap()), [0, 1, 2, 3]);
+    }
+
+    #[test]
     fn perform_refuses_unsupported_and_unconfirmed() {
         let nz = |v| NonZeroU64::new(v).unwrap();
         let ctx = HostCtx::new("discord-op-test");
-        assert_eq!(perform(&ctx, 1, DiscordOp::ClearCustomStatus), Err(Error::Refused));
+        assert_eq!(perform(&ctx, 1, DiscordOp::RestoreCustomStatus), Err(Error::Refused));
         assert!(matches!(perform(&ctx, 1, DiscordOp::SetCustomStatus(CustomStatusInput::default())), Err(Error::Invalid(_))));
+        assert_eq!(perform(&ctx, 1, DiscordOp::PinMessage { channel: nz(1), message: nz(2) }), Err(Error::Unsupported));
         assert_eq!(perform(&ctx, 1, DiscordOp::SpotifyPlayer), Err(Error::Refused));
-        assert_eq!(
-            perform(&ctx, 1, DiscordOp::PinMessage { channel: nz(1), message: nz(2) }),
-            Err(Error::Unsupported)
-        );
         assert!(matches!(
             perform(&ctx, 1, DiscordOp::QuestVideoProgress { quest_id: nz(30), timestamp_secs: f64::NAN }),
             Err(Error::Invalid(_))
@@ -556,5 +655,31 @@ mod tests {
             ),
             Err(Error::Refused)
         );
+    }
+
+    #[test]
+    fn a_custom_status_needs_your_yes() {
+        let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let root = std::env::temp_dir().join(format!("evi-status-access-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Evi")).unwrap();
+        std::env::set_var("APPDATA", &root);
+        let ctx = HostCtx::new("status-access-test");
+        let row = || consent::rows(&ctx).next().is_some();
+        let set = DiscordOp::SetCustomStatus(CustomStatusInput { text: Some("Out".into()), ..Default::default() });
+
+        probed(&ctx, &DiscordOp::RestoreCustomStatus);
+        assert!(!row(), "giving yours back asks nothing");
+        probed(&ctx, &set);
+        assert!(row(), "you can answer before it asks");
+        STATUS.set(&ctx, false);
+        for op in [set, DiscordOp::ClearCustomStatus] {
+            assert_eq!(perform(&ctx, 1, op), Err(Error::Refused));
+        }
+        assert!(ctx.people.lock().unwrap().review.is_none(), "it isn't asked twice");
+
+        consent::forget(&ctx.id);
+        match old { Some(v) => std::env::set_var("APPDATA", v), None => std::env::remove_var("APPDATA") }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

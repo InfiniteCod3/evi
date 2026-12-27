@@ -7,13 +7,14 @@ use evi_plugin::extensions::{
     Input,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct ImageClock { start: Option<Instant>, deadline: Option<Instant> }
 
 impl ImageClock {
-    fn frame(&mut self, image: &Image, now: Instant) -> Option<Image> {
+    pub(super) fn frame(&mut self, image: &Image, now: Instant) -> Option<Image> {
         let Image::Frames { svgs, frame_ms } = image else { return Some(image.clone()) };
         if svgs.len() <= 1 { return svgs.first().cloned().map(Image::Svg); }
         let elapsed = now.duration_since(*self.start.get_or_insert(now)).as_millis();
@@ -47,6 +48,72 @@ fn panel_images_share_the_earliest_deadline_and_skip_late_frames() {
     assert_eq!(clock.wait(later), Some(Duration::from_millis(75)));
     clock.frame(&Image::Frames { svgs: vec!["one".into()], frame_ms: 20 }, later);
     assert_eq!(clock.wait(later), None);
+}
+
+/// Since when each of a plugin's buttons is where it is, for those drawn in the last frame
+#[derive(Default)]
+pub(super) struct Settled {
+    last: HashMap<String, (Rect, Instant)>,
+    now: HashMap<String, (Rect, Instant)>,
+}
+
+impl Settled {
+    pub(super) fn next_frame(&mut self) {
+        self.last = std::mem::take(&mut self.now);
+    }
+    /// Asked in every frame the button is drawn in: whether a click on it now was meant for it, and not for
+    /// what was there before
+    pub(super) fn is(&mut self, id: &str, r: Rect, now: Instant) -> bool {
+        let (_, since) = self.last.get(id).copied().filter(|(at, _)| *at == r).unwrap_or((r, now));
+        self.now.insert(id.into(), (r, since));
+        now.duration_since(since) >= Duration::from_millis(500)
+    }
+}
+
+#[test]
+fn a_button_settles_where_it_stays() {
+    let (start, mut settled) = (Instant::now(), Settled::default());
+    let mut frame = |ms, y: Option<f32>| {
+        settled.next_frame();
+        y.is_some_and(|y| settled.is("a", Rect::new(0., y, 80., 34.), start + Duration::from_millis(ms)))
+    };
+    assert!(!frame(0, Some(10.)) && !frame(499, Some(10.)) && frame(500, Some(10.)));
+    assert!(!frame(600, Some(50.)), "it moved");
+    assert!(frame(1100, Some(50.)));
+    assert!(!frame(1200, None) && !frame(1300, Some(50.)), "it was gone");
+}
+
+/// The question that's up, and since when
+#[derive(Default)]
+pub(super) struct Question(Option<(u64, Instant)>);
+
+impl Question {
+    const READ_FIRST: Duration = Duration::from_millis(600);
+
+    fn up(&mut self, token: u64, now: Instant) {
+        if self.0.is_none_or(|(t, _)| t != token) { self.0 = Some((token, now)); }
+    }
+    /// A click that comes too early starts the wait again: clicking on doesn't answer
+    fn takes_click(&mut self, now: Instant) -> bool {
+        let read = self.0.is_some_and(|(_, since)| now.duration_since(since) >= Self::READ_FIRST);
+        if !read { self.0 = self.0.map(|(token, _)| (token, now)); }
+        read
+    }
+}
+
+#[test]
+fn a_question_takes_a_click_once_it_has_been_up() {
+    let mut question = Question::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    question.up(7, at(0));
+    assert!(!question.takes_click(at(599)));
+    question.up(7, at(700));
+    assert!(!question.takes_click(at(1198)), "the early click started the wait again");
+    question.up(7, at(1800));
+    assert!(question.takes_click(at(1800)));
+    question.up(8, at(1800));
+    assert!(!question.takes_click(at(1900)), "another question");
 }
 
 fn fraction(scale: &Scale, n: f64) -> f32 { ((n - scale.min) / (scale.max - scale.min)).clamp(0., 1.) as f32 }
@@ -118,7 +185,8 @@ impl Ui {
             }
             UiItem::Widget { key, scope, node, widget } => {
                 let fid = format!("ext:{id}:{key}:{node}");
-                if let Some(input) = self.widget(&fid, widget, r) { services::input(id, *scope, *key, *node, input); }
+                let meant = self.settled.is(&fid, r, Instant::now());
+                if let Some(input) = self.widget(id, &fid, widget, r) { services::window_input(id, *scope, *key, *node, input, meant); }
             }
             UiItem::Viewer(v) => {
                 let y = if let Some(px) = &v.pixels {
@@ -137,15 +205,18 @@ impl Ui {
             UiItem::Review(request) => {
                 let mut y = self.heading(&request.title, &request.body, r);
                 let disabled = self.data.read_only || !self.dialog_open;
+                self.question.up(request.token, Instant::now());
+                let mut said = None;
                 for (index, c) in request.choices.iter().enumerate() {
                     let k = format!("review:{}:{index}", request.token);
                     let clicked = if c.danger && !disabled { self.danger_button(&k, &c.label, r.x, y) }
                         else { self.button(&k, &c.label, None, r.x, y, false, disabled) };
-                    if clicked && !disabled { services::review::answer(id, request.token, Some(index)); }
+                    if clicked { said = Some(Some(index)); }
                     y += 40.;
                 }
-                if self.button("review-cancel", "Cancel", None, r.x, y, false, disabled) && !disabled {
-                    services::review::answer(id, request.token, None);
+                if self.button("review-cancel", "Cancel", None, r.x, y, false, disabled) { said = Some(None); }
+                if let Some(choice) = said.filter(|_| !disabled && self.question.takes_click(Instant::now())) {
+                    services::review::answer(id, request.token, choice);
                 }
             }
             _ => (),
@@ -246,7 +317,7 @@ impl Ui {
         }
     }
 
-    fn widget(&mut self, id: &str, widget: &Widget, r: Rect) -> Option<Input> {
+    fn widget(&mut self, plugin: &str, id: &str, widget: &Widget, r: Rect) -> Option<Input> {
         let colour = |rgb: Option<u32>, fallback| rgb.map_or(fallback, |n| Colour::hex(&format!("{:06x}", n & 0xffffff)));
         match widget {
             Widget::Person(person) => {
@@ -256,6 +327,10 @@ impl Ui {
             }
             Widget::Icon(image) | Widget::Image { image, .. } => {
                 if r.bottom() <= self.view.y || r.y >= self.view.bottom() { return None; }
+                if let Image::Url(url) = image {
+                    self.picture(plugin, url, widget, r);
+                    return None;
+                }
                 let size = match widget { Widget::Image { width, .. } => *width as f32, _ => 24. }.min(r.w).min(r.h);
                 let glyph = evi_plugin::extensions::ui::Glyph { image: self.image_clock.frame(image, Instant::now())?, argb: None, fallback: None };
                 if let Some(mark) = crate::plugins::people::Mark::glyph(&glyph, "") {

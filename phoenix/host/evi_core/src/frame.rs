@@ -19,7 +19,7 @@
 //! overlay between draw_roots and the sort), and the quad insert as what the overlay calls twice
 //! that copies 0xa0 bytes and tags them 3 (Quad).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use retour::GenericDetour;
@@ -58,6 +58,14 @@ static QUADS_AT: AtomicUsize = AtomicUsize::new(0);
 static OFF: AtomicBool = AtomicBool::new(false);
 static ON: AtomicBool = AtomicBool::new(false);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// 3 until a frame says: more than any row needs, so a picture is never too small
+static SCALE: AtomicU32 = AtomicU32::new(3.0f32.to_bits());
+
+/// Device pixels per logical pixel, as the last frame was drawn
+pub(crate) fn scale() -> f32 {
+    f32::from_bits(SCALE.load(Ordering::Relaxed))
+}
 
 /// Message id for each code (0 = free)
 static IDS: [AtomicU64; CODES] = [const { AtomicU64::new(0) }; CODES];
@@ -473,12 +481,48 @@ unsafe extern "C" fn overlay_hook(this: *mut u8, scene: *mut u8, w: f32, h: f32,
     }
 }
 
+fn is_main_window(w: f32, h: f32) -> bool {
+    let Some(main) = crate::pages::main_hwnd() else { return false };
+    let (mw, mh) = crate::comp::client_size(main);
+    (mw as f32 - w).abs() < 1.5 && (mh as f32 - h).abs() < 1.5
+}
+
+/// A quad that hides what's under it
+struct Over {
+    order: u32,
+    bounds: [f32; 4],
+    mask: [f32; 4],
+}
+
+/// The quads that can lie over a row icon: found once a frame, not for each icon
+unsafe fn may_cover(quads: *const u8, len: usize, icons: &[(u32, [f32; 4], [f32; 4], u32)]) -> Vec<Over> {
+    let Some(lowest) = icons.iter().map(|i| i.3).min() else { return vec![] };
+    (0..len)
+        .map(|i| quads.add(i * QUAD))
+        .filter(|&q| rd::<u32>(q, ORDER) > lowest && rd::<f32>(q, SOLID + 12) > 0.3)
+        .map(|q| Over { order: rd(q, ORDER), bounds: rd(q, BOUNDS), mask: rd(q, MASK) })
+        .collect()
+}
+
+/// Where a row icon can be pointed at: the part its list shows, unless a menu, profile or dialog is over it
+fn uncovered(over: &[Over], (tag, [x, y, w, h], [mx, my, mw, mh], order): (u32, [f32; 4], [f32; 4], u32)) -> Option<crate::native_rows::tips::Spot> {
+    let bounds = [x.max(mx), y.max(my), (x + w).min(mx + mw), (y + h).min(my + mh)];
+    if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
+        return None;
+    }
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let on = |[x, y, w, h]: [f32; 4]| cx >= x && cy >= y && cx < x + w && cy < y + h;
+    let covered = over.iter().any(|o| o.order > order && on(o.bounds) && on(o.mask));
+    (!covered).then_some(crate::native_rows::tips::Spot { tag, bounds })
+}
+
 fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
     let n = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 {
         log("frame: GPUI's first frame went through Evi");
     }
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    SCALE.store(scale.to_bits(), Ordering::Relaxed);
     let (dw, dh) = (w * scale, h * scale);
     unsafe {
         if QUADS_AT.load(Ordering::Relaxed) == 0 {
@@ -510,6 +554,7 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
         let danger = crate::tint::danger();
         let bar = (2.0 * scale).round().max(1.0);
         let mut markers: Vec<Marker> = Vec::new();
+        let mut icons: Vec<(u32, [f32; 4], [f32; 4], u32)> = Vec::new();
         let (mut fresh, mut near) = (0u64, 0u64);
         for i in 0..len {
             let q = ptr.add(i * QUAD);
@@ -517,6 +562,11 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
                 continue;
             }
             let c: [f32; 4] = rd(q, SOLID);
+            if let Some(tag) = crate::native_rows::tips::tag_of(c) {
+                wr(q, SOLID + 12, c[3].min(crate::native_rows::tips::UNSEEN));
+                icons.push((tag, rd(q, BOUNDS), rd(q, MASK), rd(q, ORDER)));
+                continue;
+            }
             let code = match kept_code(c) {
                 Some(k) => k,
                 None => match fresh_code(c) {
@@ -540,6 +590,10 @@ fn frame(scene: *mut u8, w: f32, h: f32, scale: f32) {
                 },
             };
             markers.push(Marker { id: id_of(code), bounds: rd(q, BOUNDS), mask: rd(q, MASK), order: rd(q, ORDER) });
+        }
+        if is_main_window(dw, dh) {
+            let over = may_cover(ptr, len, &icons);
+            crate::native_rows::tips::drawn(icons.into_iter().filter_map(|i| uncovered(&over, i)).collect());
         }
         if probe() {
             probe_draw(scene, n, dw, dh, scale, &markers, danger, fresh, near);
@@ -924,5 +978,24 @@ mod tests {
         let b = code_for(1_234_567_890_123_456_790).unwrap();
         assert_ne!(a, b);
         assert_eq!(code_for(0), None);
+    }
+
+    #[test]
+    fn an_icon_under_something_cant_be_pointed_at() {
+        let make = |order: u32, bounds: [f32; 4], mask: [f32; 4], alpha: f32| {
+            let mut q = quad(bounds, mask, [0.0, 0.0, 0.0, alpha], 0.0);
+            unsafe { wr(q.as_mut_ptr(), ORDER, order) };
+            q
+        };
+        let window = [0.0, 0.0, 800.0, 600.0];
+        let icon = (7, [100.0, 100.0, 16.0, 16.0], window, 5);
+        let check = |quads: &[[u8; QUAD]], icon| unsafe { uncovered(&may_cover(quads.as_ptr().cast(), quads.len(), &[icon]), icon).map(|s| s.bounds) };
+        let shown = Some([100.0, 100.0, 116.0, 116.0]);
+        assert_eq!(check(&[make(1, window, window, 1.0)], icon), shown, "its row's background is under it");
+        assert_eq!(check(&[make(9, [90.0, 90.0, 200.0, 200.0], window, 1.0)], icon), None, "a menu is over it");
+        assert_eq!(check(&[make(9, window, window, 0.1)], icon), shown, "a hover tint doesn't hide it");
+        assert_eq!(check(&[make(9, [90.0, 90.0, 200.0, 200.0], [0.0, 300.0, 800.0, 300.0], 1.0)], icon), shown, "clipped away there");
+        assert_eq!(check(&[], (7, icon.1, [0.0, 110.0, 800.0, 400.0], 5)), Some([100.0, 110.0, 116.0, 116.0]), "half scrolled out");
+        assert_eq!(check(&[], (7, icon.1, [0.0, 200.0, 800.0, 400.0], 5)), None, "scrolled out");
     }
 }

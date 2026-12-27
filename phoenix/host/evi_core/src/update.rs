@@ -1,6 +1,6 @@
 //! Evi for Phoenix updates itself. A few seconds after Phoenix starts (and every 6 hours while it
-//! runs; sooner after a check that failed), it asks for Evi's GitHub releases (evi.rest's mirror
-//! first, then GitHub), takes the newest `phoenix-v<version>` one above this Evi, downloads its
+//! runs; sooner after a check that failed), it asks for this fork's GitHub releases (BleedDev/evi's
+//! Setup would put an Evi without the fork's hooks over this one), takes the newest `phoenix-v<version>` one above this Evi, downloads its
 //! `Evi-for-Phoenix-Setup-<version>.exe`, checks
 //! it against the release's `.sha256` file and runs it with `--quiet`. Setup puts the new files in
 //! place (a DLL Phoenix has loaded is moved aside, swept later), so the new Evi starts with Discord
@@ -21,8 +21,8 @@ use serde_json::Value;
 
 use crate::log;
 
-const REPO: &str = "BleedDev/evi";
-const APIS: [&str; 2] = ["https://evi.rest/v1/github", "https://api.github.com"];
+const REPO: &str = "InfiniteCod3/evi";
+const APIS: [&str; 1] = ["https://api.github.com"];
 const TAG: &str = "phoenix-v";
 const MAX_SETUP: u64 = 96 << 20;
 

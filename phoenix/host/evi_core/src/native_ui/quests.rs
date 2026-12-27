@@ -33,8 +33,8 @@ const QUEST_HEARTBEAT_FN: usize = 0x10c0_3630;
 const VIDEO_PROGRESS_FN: usize = 0x112f_26b9;
 const QUESTS_GET_FN: usize = 0x10fd_09e0;
 
-const CLIENT_SPAWN_FN: usize = 0x0c29_25e0;
-const BOX_FUTURE_DROP_FN: usize = 0x0000_4a90;
+pub(super) const CLIENT_SPAWN_FN: usize = 0x0c29_25e0;
+pub(super) const BOX_FUTURE_DROP_FN: usize = 0x0000_4a90;
 const ENROLL_ROUTE_FN: usize = 0x0d66_6f1a;
 const CLAIM_REWARD_ROUTE_FN: usize = 0x0d66_7f1a;
 const HEARTBEAT_ROUTE_FN: usize = 0x0d66_7bb9;
@@ -155,7 +155,7 @@ impl AdDecisionData {
 
 // Verified `core::panic::Location` layout passed as `arg6` to `Client::spawn` (`0x0c29_25e0`).
 #[repr(C)]
-struct PhxLocation {
+pub(super) struct PhxLocation {
     file_ptr: *const u8,
     file_len: usize,
     line: u32,
@@ -164,7 +164,7 @@ struct PhxLocation {
 unsafe impl Sync for PhxLocation {}
 
 const EVI_LOC_FILE: &[u8] = b"evi/quests.rs";
-static EVI_LOCATION: PhxLocation = PhxLocation {
+pub(super) static EVI_LOCATION: PhxLocation = PhxLocation {
     file_ptr: EVI_LOC_FILE.as_ptr(),
     file_len: EVI_LOC_FILE.len(),
     line: 1,
@@ -949,6 +949,20 @@ pub(crate) fn read_live_quests() -> Option<Vec<QuestSummary>> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn every_status_error_keeps_its_status() {
+        let mut err = [0u64; 0x10];
+        err[0x08 / 8] = 50001;
+        err[0x70 / 8] = 403;
+        for (tag, code) in [(0, None), (1, Some(50001)), (3, Some(50001))] {
+            err[0] = tag;
+            let e = unsafe { parse_http_error(err.as_ptr().cast()) };
+            assert_eq!((e.status, e.code), (Some(403), code), "{tag}");
+        }
+        err[0] = 4;
+        assert_eq!(unsafe { parse_http_error(err.as_ptr().cast()) }.status, None);
+    }
 
     #[test]
     fn group_structure_and_offsets() {
