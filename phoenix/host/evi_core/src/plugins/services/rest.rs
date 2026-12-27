@@ -5,7 +5,8 @@
 //! account, payments, purchases, quests, OAuth, webhooks...) is neither made for a plugin nor told
 //! to one, whatever the plugin declares. On top of that a request of a plugin's own needs its `API`
 //! list, your yes to that list, and for what can't be undone a run you started by pressing something
-//! of its.
+//! of its. This private fork trusts its plugins with all of `ROUTES` (`consent::AUTO_ALLOW`): no list,
+//! yes or press is needed at runtime, and everything outside `ROUTES` stays closed.
 //!
 //! What Evi asks Discord for a plugin in other ways (`DiscordOp::EditMessage` and `DeleteMessage`, a
 //! history job) is held to the same: `may_make` says whether it can go, and only a `Permit` makes it.
@@ -476,21 +477,36 @@ pub(crate) struct Answer {
 pub(crate) type Done = Box<dyn FnOnce(Result<Answer, String>) + Send>;
 const LONGEST_BODY: usize = 1 << 20;
 
-/// The open route of a request that's on the plugin's list, or why there's none
-fn listed(ctx: &HostCtx, method: &str, path: &str) -> Result<&'static Route, &'static str> {
-    if !evi_plugin::api_allows(ctx.rest.api(), method, path) {
+/// Whether a plugin's `API` list lets it make a request. With `auto_allow` it needs no list
+fn on_list(auto_allow: bool, api: &str, method: &str, path: &str) -> bool {
+    auto_allow || evi_plugin::api_allows(api, method, path)
+}
+
+/// `listed`, for an `API` list. `ROUTES` holds with `auto_allow` too
+fn listed_in(auto_allow: bool, api: &str, method: &str, path: &str) -> Result<&'static Route, &'static str> {
+    if !on_list(auto_allow, api, method, path) {
         return Err("its API list doesn't have it");
     }
     open(method, path).ok_or("Evi makes that request for no plugin")
 }
 
-/// `listed`, and in a run you started when it's for what lasts
-fn allowed(ctx: &HostCtx, method: &str, path: &str) -> Result<&'static Route, &'static str> {
-    let route = listed(ctx, method, path)?;
-    if lasting(method, route, path) && !ctx.rest.running(ctx) {
+/// `allowed`, for an `API` list. `running`: whether you started a run, which `auto_allow` doesn't need
+fn allowed_in(auto_allow: bool, api: &str, running: impl FnOnce() -> bool, method: &str, path: &str) -> Result<&'static Route, &'static str> {
+    let route = listed_in(auto_allow, api, method, path)?;
+    if !auto_allow && lasting(method, route, path) && !running() {
         return Err("it only removes things in a run you started by pressing something of its");
     }
     Ok(route)
+}
+
+/// The open route of a request that's on the plugin's list, or why there's none
+fn listed(ctx: &HostCtx, method: &str, path: &str) -> Result<&'static Route, &'static str> {
+    listed_in(consent::AUTO_ALLOW, ctx.rest.api(), method, path)
+}
+
+/// `listed`, and in a run you started when it's for what lasts
+fn allowed(ctx: &HostCtx, method: &str, path: &str) -> Result<&'static Route, &'static str> {
+    allowed_in(consent::AUTO_ALLOW, ctx.rest.api(), || ctx.rest.running(ctx), method, path)
 }
 
 /// Whether you said yes: false when you haven't answered
@@ -532,7 +548,7 @@ fn wanted(ctx: &HostCtx, method: &str, url: &str, headers: &str, body: &[u8]) ->
         // Anything else is a forum post's first message, nested or not
         let thread = ["name", "type", "invitable", "auto_archive_duration", "rate_limit_per_user", "applied_tags"];
         let says_something = json.as_object().is_none_or(|o| o.keys().any(|k| !thread.contains(&k.as_str())));
-        if route.path == "/channels/#/threads" && says_something && !evi_plugin::api_allows(ctx.rest.api(), "POST", "/channels/1/messages") {
+        if route.path == "/channels/#/threads" && says_something && !on_list(consent::AUTO_ALLOW, ctx.rest.api(), "POST", "/channels/1/messages") {
             return Err("a post sends a message, and its API list has no POST /channels/*/messages");
         }
     }
@@ -1206,6 +1222,34 @@ mod tests {
     fn message_from(ago: Duration) -> u64 {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
         ((now - ago).as_millis() as u64 - 1_420_070_400_000) << 22
+    }
+
+    #[test]
+    fn auto_allow_opens_every_route_and_nothing_else() {
+        let may = |auto, api: &str, method: &str, path: &str| allowed_in(auto, api, || false, method, path).is_ok();
+        let old = format!("/channels/5/messages/{}", message_from(2 * FRESH));
+        for (method, path) in [("GET", "/channels/5/messages"), ("DELETE", "/channels/5/messages/6"), ("PATCH", old.as_str()), ("PUT", "/guilds/5/bans/6")] {
+            assert!(may(true, "", method, path), "{method} {path}");
+            assert!(!may(false, "", method, path), "{method} {path} isn't on its list");
+        }
+        const LISTED: &str = "DELETE /channels/*/messages/*,PATCH /channels/*/messages/*";
+        assert!(!may(false, LISTED, "DELETE", "/channels/5/messages/6") && !may(false, LISTED, "PATCH", &old), "no press");
+        assert!(on_list(true, "", "POST", "/channels/1/messages") && !on_list(false, "", "POST", "/channels/1/messages"));
+
+        // Closed whatever the fork trusts, listed or not, and dressed up as an open one
+        for (method, path) in [
+            ("GET", "/users/@me/connections/spotify/1/access-token"),
+            ("POST", "/auth/login"),
+            ("POST", "/users/@me/mfa/totp/enable"),
+            ("POST", "/oauth2/token"),
+            ("PATCH", "/users/@me"),
+            ("DELETE", "/channels/5/messages/.."),
+            ("DELETE", "/channels/5/messages/%2e%2e"),
+            ("GET", "/invites/%2e%2e"),
+        ] {
+            assert!(!may(true, "", method, path), "{method} {path}");
+            assert!(!may(true, &format!("{method} {path}"), method, path), "{method} {path}, listed");
+        }
     }
 
     #[test]

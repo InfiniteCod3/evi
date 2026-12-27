@@ -9,6 +9,10 @@ use std::{
     time::Duration,
 };
 
+/// Private fork: plugins are trusted locally, so consent prompts and permission rows stay off at
+/// runtime. Tests keep upstream's behaviour.
+pub(super) const AUTO_ALLOW: bool = !cfg!(test);
+
 pub(super) const ASK_FOR: Duration = Duration::from_secs(60);
 /// One question at a time, whichever plugin asks
 pub(super) static ASKING: AtomicBool = AtomicBool::new(false);
@@ -91,6 +95,11 @@ fn said(answers: &BTreeMap<String, bool>, id: &str, account: Option<u64>, scope:
     here.or_else(|| answers.get(id).filter(|yes| !**yes)).copied()
 }
 
+/// What counts as your answer: always a yes with `auto_allow`, also over a no saved earlier
+fn effective_answer(auto_allow: bool, stored: Option<bool>) -> Option<bool> {
+    if auto_allow { Some(true) } else { stored }
+}
+
 impl Consent {
     fn with<R>(&self, f: impl FnOnce(&mut BTreeMap<String, bool>) -> R) -> R {
         let mut g = self.answers.lock().unwrap_or_else(|e| e.into_inner());
@@ -121,7 +130,7 @@ impl Consent {
     }
 
     pub(super) fn answer(&self, ctx: &HostCtx) -> Option<bool> {
-        self.with(|a| said(a, &ctx.id, account(), (self.scope)(ctx)))
+        effective_answer(AUTO_ALLOW, self.with(|a| said(a, &ctx.id, account(), (self.scope)(ctx))))
     }
 
     /// The plugin found out it can ask, so you can answer in its settings before it does: for what
@@ -159,6 +168,9 @@ impl Consent {
     }
 
     fn item(&self, ctx: &HostCtx) -> Option<UiItem> {
+        if AUTO_ALLOW {
+            return None;
+        }
         let answer = self.answer(ctx);
         if answer.is_none() && ctx.may_ask.load(Ordering::Acquire) & self.bit == 0 {
             return None;
@@ -184,6 +196,14 @@ mod tests {
             assert_eq!(ALL.iter().map(|c| of(c)).collect::<std::collections::HashSet<_>>().len(), 7);
         }
         assert!(ALL.iter().all(|c| c.row.starts_with("evi.")));
+    }
+
+    #[test]
+    fn auto_allow_is_a_yes_over_any_answer() {
+        for stored in [None, Some(false), Some(true)] {
+            assert_eq!(effective_answer(true, stored), Some(true));
+            assert_eq!(effective_answer(false, stored), stored);
+        }
     }
 
     #[test]
