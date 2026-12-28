@@ -20,6 +20,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 const EVI_REPO: &str = "BleedDev/evi";
+/// Private fork default: never pull upstream BleedDev/evi releases or hit evi.rest's mirror.
+const DEFAULT_REPO: &str = "InfiniteCod3/evi";
 /// Whose releases are installed. A fork builds with EVI_PHOENIX_UPDATE_REPO=<owner>/<repo> for its own.
 /// Its casing must be GitHub's exactly (`Owner/Repo`): download URLs are checked with `starts_with` against it.
 pub const REPO: &str = repo_or_default(option_env!("EVI_PHOENIX_UPDATE_REPO"));
@@ -28,7 +30,7 @@ pub const REPO: &str = repo_or_default(option_env!("EVI_PHOENIX_UPDATE_REPO"));
 const fn repo_or_default(repo: Option<&'static str>) -> &'static str {
     match repo {
         Some(repo) if !repo.is_empty() => repo,
-        _ => EVI_REPO,
+        _ => DEFAULT_REPO,
     }
 }
 
@@ -287,13 +289,14 @@ mod tests {
     #[test]
     fn a_fork_asks_github_only() {
         assert_eq!(apis(EVI_REPO), ["https://evi.rest/v1/github", "https://api.github.com"]);
+        assert_eq!(apis(DEFAULT_REPO), ["https://api.github.com"]);
         assert_eq!(apis("someone/evi"), ["https://api.github.com"]);
     }
 
     #[test]
     fn an_empty_repo_is_evis_own() {
-        assert_eq!(repo_or_default(None), EVI_REPO);
-        assert_eq!(repo_or_default(Some("")), EVI_REPO);
+        assert_eq!(repo_or_default(None), DEFAULT_REPO);
+        assert_eq!(repo_or_default(Some("")), DEFAULT_REPO);
         assert_eq!(repo_or_default(Some("someone/evi")), "someone/evi");
     }
 
